@@ -1,0 +1,153 @@
+"""
+Optional variants of the sim_minimal step. Three independent switches:
+
+  rule    'highest'    leader in each dim = neighbour with the highest value
+                       (the original rule; repulsive when the signs differ)
+          'bestworst'  in each dim, move toward the best match and away from
+                       the worst match (largest / smallest own * other product)
+  mutual  False        only the follower moves (original)
+          True         the leader is pulled back equally, so net momentum is 0
+                       and pulls inside a cluster cancel
+  solve   False        everyone reacts to current positions (original)
+          True         everyone anticipates where the leaders they are drawn
+                       to will be, by solving one sparse linear system
+
+With all switches off, step() is fast.step(), bit for bit.
+
+Energy: H = sum over links of w * distance, w = own pref * leader's pref.
+With links held fixed, mutual + solve never raises H (up to the small distance
+floor). The solve treats attraction (w > 0, convex) implicitly and repulsion
+(w < 0, no minimum) as a fixed push from current positions; putting repulsion
+in the matrix would make the system indefinite.
+"""
+
+import numpy as np
+from numba import njit, prange
+from scipy.sparse import csc_matrix
+from scipy.sparse.linalg import splu
+
+from . import fast
+from .sim import K, N_NBR, STEP_SIZE
+
+RULES = ('highest', 'bestworst')
+N_REFINE = 2       # passes refreshing the link distances inside one solve
+MIN_DIST = 1e-5    # floor on link distance inside the solve
+
+
+@njit(parallel=True, cache=True)
+def _links(q, prefs, start, order, g, n_nbr, bestworst):
+    """Leaders (N, L) and link weights (N, L); L = K, or 2K for 'bestworst'."""
+    n, k_dims = prefs.shape
+    n_links = 2 * k_dims if bestworst else k_dims
+    lead = np.empty((n, n_links), np.int64)
+    w = np.empty((n, n_links))
+    for blk in prange((n + fast.BLOCK - 1) // fast.BLOCK):
+        bd = np.empty(n_nbr)
+        bi = np.empty(n_nbr, np.int64)
+        for i in range(blk * fast.BLOCK, min(n, (blk + 1) * fast.BLOCK)):
+            fast._knn(i, q, start, order, g, bd, bi)
+            for k in range(k_dims):
+                if bestworst:
+                    own = np.float64(prefs[i, k])
+                    hi = lo = own * np.float64(prefs[bi[0], k])
+                    jhi = jlo = bi[0]
+                    for m in range(1, n_nbr):
+                        v = own * np.float64(prefs[bi[m], k])
+                        if v > hi:
+                            hi, jhi = v, bi[m]
+                        if v < lo:
+                            lo, jlo = v, bi[m]
+                    lead[i, k], w[i, k] = jhi, hi
+                    lead[i, k_dims + k], w[i, k_dims + k] = jlo, lo
+                else:
+                    b = bi[0]
+                    for m in range(1, n_nbr):
+                        if prefs[bi[m], k] > prefs[b, k]:
+                            b = bi[m]
+                    lead[i, k] = b
+                    w[i, k] = np.float64(prefs[i, k] * prefs[b, k])
+    return lead, w
+
+
+def links(pos, prefs, rule='highest'):
+    """Who each particle responds to, and how strongly (+ toward, - away)."""
+    if rule not in RULES:
+        raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
+    q = pos % 1.0
+    start, order = fast._build_grid(q, fast.G)
+    return _links(q, prefs, start, order, fast.G, N_NBR, rule == 'bestworst')
+
+
+def offsets(pos, lead):
+    """Shortest vectors (N, L, 2) to the leaders, and their lengths (N, L)."""
+    v = pos[lead] - pos[:, None]
+    v -= np.round(v)
+    return v, np.sqrt((v ** 2).sum(-1))
+
+
+def energy(pos, lead, w):
+    """Mean over particles of sum(w * distance to leader)."""
+    return (w * offsets(pos, lead)[1]).sum() / len(pos)
+
+
+def _to_leaders(lead, f):
+    """Sum the link vectors f (N, L, 2) onto the leaders they point at."""
+    b, f = lead.ravel(), f.reshape(-1, 2)
+    return np.stack([np.bincount(b, f[:, d], len(lead)) for d in (0, 1)], 1)
+
+
+def move_direct(pos, lead, w, mutual, h=STEP_SIZE):
+    """Displacement when everyone reacts to current positions."""
+    v, d = offsets(pos, lead)
+    f = h * w[..., None] * v / np.maximum(d, 1e-12)[..., None]
+    return f.sum(1) - (_to_leaders(lead, f) if mutual else 0.0)
+
+
+def move_solved(pos, lead, w, mutual, h=STEP_SIZE):
+    """Displacement dx when attraction uses the leaders' NEW positions:
+
+        dx_i = h * sum_attract a * (v + dx_leader - dx_i)  +  repulsion,
+        a = w / distance
+
+    (plus the equal and opposite terms on the leaders if mutual). One-sided
+    this is everyone's best reply to everyone else; mutual, the matrix is
+    symmetric positive definite and dx minimises H plus the cost of moving.
+    """
+    n, n_links = lead.shape
+    v, d = offsets(pos, lead)
+    d = np.maximum(d, MIN_DIST)
+    push = h * np.minimum(w, 0)[..., None] * v / d[..., None]
+    fixed = push.sum(1) - (_to_leaders(lead, push) if mutual else 0.0)
+    pull = h * np.maximum(w, 0)
+    diag, i, b = np.arange(n), np.repeat(np.arange(n), n_links), lead.ravel()
+    for _ in range(N_REFINE):
+        a = pull / d
+        f = a[..., None] * v
+        rhs, dg = fixed + f.sum(1), 1.0 + a.sum(1)
+        rows, cols, vals = [diag, i], [diag, b], [-a.ravel()]
+        if mutual:
+            rhs = rhs - _to_leaders(lead, f)
+            dg = dg + np.bincount(b, a.ravel(), n)
+            rows.append(b)
+            cols.append(i)
+            vals.append(-a.ravel())
+        m = csc_matrix((np.concatenate([dg] + vals),
+                        (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
+        dx = splu(m, permc_spec='MMD_AT_PLUS_A').solve(rhs)
+        d = np.maximum(np.sqrt(((v + dx[lead] - dx[:, None]) ** 2).sum(-1)), MIN_DIST)
+    return dx
+
+
+def step(pos, prefs, rule='highest', mutual=False, solve=False):
+    """Advance one step; returns new positions."""
+    if rule == 'highest' and not mutual and not solve:
+        return fast.step(pos, prefs)
+    lead, w = links(pos, prefs, rule)
+    move = move_solved if solve else move_direct
+    return (pos + move(pos, lead, w, mutual)) % 1.0
+
+
+def describe(rule='highest', mutual=False, solve=False):
+    return ', '.join(('best/worst match' if rule == 'bestworst' else 'highest value',
+                      'mutual' if mutual else 'one-sided',
+                      'solved' if solve else 'direct'))

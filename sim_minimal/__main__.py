@@ -12,9 +12,13 @@ Keys:
   C           left panel colours: preferences <-> movement measure
   M           movement measure: spread / confinement / speed
   [ / ]       movement window W (halve / double, in steps)
+  L           rule: highest value leads <-> best match / worst match
+  B           pulls: one-sided <-> mutual (both ends of a link move)
+  V           step: direct <-> solved (anticipates the leaders' own moves)
+              L, B and V take effect at once and can be combined (see solve.py)
   O           3D auto-rotate on/off (drag in the right panel to rotate)
   Axes are labelled +p0/-p0 etc. at each end (p0 red, p1 green, p2 blue)
-Window title shows the step count, speed and the colour scale.
+Window title shows the rule, step count, speed and the colour scale.
 """
 
 import time
@@ -22,7 +26,7 @@ import glfw
 import moderngl
 import numpy as np
 
-from . import sim, fast
+from . import sim, solve
 from .movestats import MoveStats, MODES, colors_for
 
 TRAIL_DECAY = 0.98
@@ -300,6 +304,7 @@ def main():
 
     state = dict(running=True, render_every=1, reset=False, pref_view=True,
                  color_move=False, mode=0, rotate=True,
+                 rule='highest', mutual=False, solve=False,
                  yaw=np.radians(35), pitch=np.radians(20), drag=None)
 
     def on_key(win, key, scancode, action, mods):
@@ -325,6 +330,12 @@ def main():
             stats.window = max(10, stats.window // 2)
         elif key == glfw.KEY_RIGHT_BRACKET:
             stats.window = min(20000, stats.window * 2)
+        elif key == glfw.KEY_L:
+            state['rule'] = 'highest' if state['rule'] == 'bestworst' else 'bestworst'
+        elif key == glfw.KEY_B:
+            state['mutual'] = not state['mutual']
+        elif key == glfw.KEY_V:
+            state['solve'] = not state['solve']
         elif key == glfw.KEY_O:
             state['rotate'] = not state['rotate']
         elif key in (glfw.KEY_Q, glfw.KEY_ESCAPE):
@@ -370,9 +381,10 @@ def main():
         # Every step updates the movement stats and the trail image (decay
         # into trail2, splat on top, swap); only presenting to the screen is
         # skipped for render_every > 1, so it all looks the same at any speed.
+        variant = {k: state[k] for k in ('rule', 'mutual', 'solve')}
         if state['running']:
             for _ in range(state['render_every']):
-                new_pos = fast.step(pos, prefs)
+                new_pos = solve.step(pos, prefs, **variant)
                 stats.update(pos, new_pos)
                 pos = new_pos
                 step_count += 1
@@ -430,7 +442,7 @@ def main():
             sps = max(0, step_count - steps_window) / (now - t_window)
             frames, t_window, steps_window = 0, now, step_count
         status = "running" if state['running'] else "paused"
-        title = (f"sim_minimal [{status}]  step {step_count}  "
+        title = (f"sim_minimal [{status}]  {solve.describe(**variant)}  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")
         if state['pref_view'] or state['color_move']:
