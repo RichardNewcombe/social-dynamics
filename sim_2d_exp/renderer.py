@@ -756,6 +756,8 @@ def run():
     frame_count = 0
     fps_time = time.perf_counter()
     fps = 0.0
+    steps_per_sec = 0.0
+    sps_step_count = 0     # sim.step_count at the start of the current FPS window
     t_sim = 0.0
     prev_pref_view = -1    # track right_view to clear pref trail on mode switch
     prev_vis_source = -1   # track vis_pref_source to clear trails on switch
@@ -783,12 +785,21 @@ def run():
                 ctx.clear(0, 0, 0)
         prev_vis_source = cur_vis_source
 
-        # ── Physics step ──
-        t0 = time.perf_counter()
-        if running_sim:
-            spf = params['steps_per_frame']
-            reuse = params['reuse_neighbors']
-            for sub in range(spf):
+        # ── Physics step + per-step buffer updates ──
+        # Render Every N: run N groups of Steps/Frame, updating every trail
+        # image after each step; only the screen draw below is skipped, so
+        # trails look the same at any Render Every N (just faster).
+        # Reuse Neighbors only applies within a Steps/Frame group, so with
+        # Steps/Frame=1 every step gets a fresh neighbor search.
+        # When paused, run the buffer updates once per frame (trails fade).
+        t_sim = 0.0
+        spf = params['steps_per_frame']
+        reuse = params['reuse_neighbors']
+        n_steps = spf * max(1, int(params['render_every'])) if running_sim else 1
+        for sub in range(n_steps):
+            if running_sim:
+                t0 = time.perf_counter()
+                reuse_nbrs = reuse and (sub % spf) > 0
                 clust_on = params['cluster_enabled']
                 l1_w = params['cluster_l1_weight'] if clust_on else 0.0
 
@@ -796,9 +807,9 @@ def run():
                     # L0 + L1: snapshot, run L0, capture movement, run cluster,
                     # add L1 contribution, re-apply combined movement.
                     old_pos = sim.pos.copy()
-                    sim.step(reuse_neighbors=(reuse and sub > 0))
+                    sim.step(reuse_neighbors=reuse_nbrs)
                     if shadow_sim is not None:
-                        shadow_sim.step(reuse_neighbors=(reuse and sub > 0))
+                        shadow_sim.step(reuse_neighbors=reuse_nbrs)
                     dt = params['step_size']
                     # Periodic-aware L0 movement
                     l0_delta = sim.pos - old_pos
@@ -819,428 +830,433 @@ def run():
                         sim.pos = (old_pos + dt * total) % SPACE
                     # else: pure L0 already applied by sim.step()
                 else:
-                    sim.step(reuse_neighbors=(reuse and sub > 0))
+                    sim.step(reuse_neighbors=reuse_nbrs)
                     if shadow_sim is not None:
-                        shadow_sim.step(reuse_neighbors=(reuse and sub > 0))
+                        shadow_sim.step(reuse_neighbors=reuse_nbrs)
                     if clust_on:
                         cluster.step(sim.pos, sim.prefs, params)
-        t_sim = time.perf_counter() - t0
+                t_sim += time.perf_counter() - t0
 
-        # ── Shadow divergence ──
-        if shadow_sim is not None:
-            delta = sim.pos - shadow_sim.pos
-            delta -= SPACE * np.round(delta / SPACE)
-            shadow_divergence = float(np.sqrt((delta ** 2).mean()))
+            # ── Shadow divergence ──
+            if shadow_sim is not None:
+                delta = sim.pos - shadow_sim.pos
+                delta -= SPACE * np.round(delta / SPACE)
+                shadow_divergence = float(np.sqrt((delta ** 2).mean()))
 
-        # ── Upload particle data to GPU ──
-        positions, colors = sim.get_render_data()
-        vbo_pos.write(positions.tobytes())
-        vbo_col.write(colors.tobytes())
+            # ── Upload particle data to GPU ──
+            positions, colors = sim.get_render_data()
+            vbo_pos.write(positions.tobytes())
+            vbo_col.write(colors.tobytes())
 
-        # ── Upload shadow data ──
-        if shadow_sim is not None:
-            shadow_pos = shadow_sim.pos.astype(np.float32)
-            shadow_col = np.full((shadow_sim.n, 3), 1.0, dtype=np.float32)  # white
-            vbo_shadow_pos.write(shadow_pos.tobytes())
-            vbo_shadow_col.write(shadow_col.tobytes())
+            # ── Upload shadow data ──
+            if shadow_sim is not None:
+                shadow_pos = shadow_sim.pos.astype(np.float32)
+                shadow_col = np.full((shadow_sim.n, 3), 1.0, dtype=np.float32)  # white
+                vbo_shadow_pos.write(shadow_pos.tobytes())
+                vbo_shadow_col.write(shadow_col.tobytes())
 
-        vel_colors = sim.get_velocity_colors()
-        vbo_vel_col.write(vel_colors.tobytes())
+            # ── Trail rendering pass ──
+            trail_zoom_on = params['trail_zoom']
+            view_changed = (view_center[0] != prev_view_center[0] or
+                            view_center[1] != prev_view_center[1] or
+                            view_zoom != prev_view_zoom)
+            if trail_zoom_on and view_changed:
+                for fbo in (trail_fbo, trail_fbo2, vel_fbo, vel_fbo2,
+                            causal_fbo, causal_fbo2,
+                            pref_trail_fbo, pref_trail_fbo2):
+                    fbo.use()
+                    ctx.clear(0, 0, 0)
+            prev_view_center[0] = view_center[0]
+            prev_view_center[1] = view_center[1]
+            prev_view_zoom = view_zoom
 
-        # ── Trail rendering pass ──
-        trail_zoom_on = params['trail_zoom']
-        view_changed = (view_center[0] != prev_view_center[0] or
-                        view_center[1] != prev_view_center[1] or
-                        view_zoom != prev_view_zoom)
-        if trail_zoom_on and view_changed:
-            for fbo in (trail_fbo, trail_fbo2, vel_fbo, vel_fbo2,
-                        causal_fbo, causal_fbo2,
-                        pref_trail_fbo, pref_trail_fbo2):
-                fbo.use()
-                ctx.clear(0, 0, 0)
-        prev_view_center[0] = view_center[0]
-        prev_view_center[1] = view_center[1]
-        prev_view_zoom = view_zoom
+            if trail_zoom_on:
+                splat_center = tuple(view_center)
+                splat_zoom = view_zoom
+            else:
+                splat_center = (0.5, 0.5)
+                splat_zoom = 1.0
 
-        if trail_zoom_on:
-            splat_center = tuple(view_center)
-            splat_zoom = view_zoom
-        else:
-            splat_center = (0.5, 0.5)
-            splat_zoom = 1.0
-
-        # Pass 1: Decay
-        trail_fbo2.use()
-        ctx.clear(0, 0, 0)
-        ctx.blend_func = moderngl.ONE, moderngl.ZERO
-        trail_tex.use(0)
-        prog_trail_decay['trail_tex'] = 0
-        prog_trail_decay['decay'] = params['trail_decay']
-        vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
-
-        # Pass 2: Splat
-        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
-        prog_splat['viewport_offset'] = (0.0, 0.0)
-        prog_splat['viewport_scale'] = (1.0, 1.0)
-        prog_splat['view_center'] = splat_center
-        prog_splat['view_zoom'] = splat_zoom
-        prog_splat['point_size'] = params['point_size']
-        vao_splat.render(moderngl.POINTS)
-
-        # Pass 3: Swap
-        trail_tex, trail_tex2 = trail_tex2, trail_tex
-        trail_fbo, trail_fbo2 = trail_fbo2, trail_fbo
-
-        # ── Velocity field pass ──
-        vel_fbo2.use()
-        ctx.clear(0, 0, 0)
-        ctx.blend_func = moderngl.ONE, moderngl.ZERO
-        vel_tex.use(0)
-        prog_trail_decay['trail_tex'] = 0
-        prog_trail_decay['decay'] = params['trail_decay']
-        vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
-
-        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
-        prog_splat['viewport_offset'] = (0.0, 0.0)
-        prog_splat['viewport_scale'] = (1.0, 1.0)
-        prog_splat['view_center'] = splat_center
-        prog_splat['view_zoom'] = splat_zoom
-        prog_splat['point_size'] = params['point_size']
-        vao_vel_splat.render(moderngl.POINTS)
-
-        vel_tex, vel_tex2 = vel_tex2, vel_tex
-        vel_fbo, vel_fbo2 = vel_fbo2, vel_fbo
-
-        # ── Causal trail pass ──
-        if sim.tracked.any():
-            tracked_mask = sim.tracked
-            n_tracked = tracked_mask.sum()
-
-            tracked_pos = positions[tracked_mask]
-            tracked_col = colors[tracked_mask]
-            vbo_causal_pos.orphan(n_tracked * 2 * 4)
-            vbo_causal_pos.write(tracked_pos.tobytes())
-            vbo_causal_col.orphan(n_tracked * 3 * 4)
-            vbo_causal_col.write(tracked_col.tobytes())
-
-            causal_fbo2.use()
+            # Pass 1: Decay
+            trail_fbo2.use()
             ctx.clear(0, 0, 0)
             ctx.blend_func = moderngl.ONE, moderngl.ZERO
-            causal_tex.use(0)
+            trail_tex.use(0)
             prog_trail_decay['trail_tex'] = 0
             prog_trail_decay['decay'] = params['trail_decay']
             vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
 
+            # Pass 2: Splat
             ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
             prog_splat['viewport_offset'] = (0.0, 0.0)
             prog_splat['viewport_scale'] = (1.0, 1.0)
             prog_splat['view_center'] = splat_center
             prog_splat['view_zoom'] = splat_zoom
             prog_splat['point_size'] = params['point_size']
-            vao_causal_splat.render(moderngl.POINTS, vertices=n_tracked)
+            vao_splat.render(moderngl.POINTS)
 
-            causal_tex, causal_tex2 = causal_tex2, causal_tex
-            causal_fbo, causal_fbo2 = causal_fbo2, causal_fbo
+            # Pass 3: Swap
+            trail_tex, trail_tex2 = trail_tex2, trail_tex
+            trail_fbo, trail_fbo2 = trail_fbo2, trail_fbo
 
-        # ── Pref-space trail pass (only when pref view is active) ──
-        cur_pref_view = params['right_view']
-        if cur_pref_view in (3, 4) and cur_pref_view != prev_pref_view:
-            for fbo in (pref_trail_fbo, pref_trail_fbo2):
-                fbo.use()
+            # ── Velocity field pass (only while the Velocity view is shown;
+            #    cleared on switching to it, like the pref-space trails) ──
+            if params['right_view'] == 1:
+                if prev_pref_view != 1:
+                    for fbo in (vel_fbo, vel_fbo2):
+                        fbo.use()
+                        ctx.clear(0, 0, 0)
+                vel_colors = sim.get_velocity_colors()
+                vbo_vel_col.write(vel_colors.tobytes())
+                vel_fbo2.use()
                 ctx.clear(0, 0, 0)
-        prev_pref_view = cur_pref_view
+                ctx.blend_func = moderngl.ONE, moderngl.ZERO
+                vel_tex.use(0)
+                prog_trail_decay['trail_tex'] = 0
+                prog_trail_decay['decay'] = params['trail_decay']
+                vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
 
-        if cur_pref_view in (3, 4):
-            prefs = sim.get_vis_prefs()
-            k = sim.k
-            pref_pos = np.zeros((sim.n, 2), dtype=np.float32)
+                ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
+                prog_splat['viewport_offset'] = (0.0, 0.0)
+                prog_splat['viewport_scale'] = (1.0, 1.0)
+                prog_splat['view_center'] = splat_center
+                prog_splat['view_zoom'] = splat_zoom
+                prog_splat['point_size'] = params['point_size']
+                vao_vel_splat.render(moderngl.POINTS)
 
-            if cur_pref_view == 4:
-                # Isometric projection of 3D pref cube viewed from (1,1,1) corner.
-                d0 = prefs[:, 0] if k > 0 else np.zeros(sim.n, dtype=np.float32)
-                d1 = prefs[:, 1] if k > 1 else np.zeros(sim.n, dtype=np.float32)
-                d2 = prefs[:, 2] if k > 2 else np.zeros(sim.n, dtype=np.float32)
-                sqrt2 = np.float32(np.sqrt(2))
-                sqrt6 = np.float32(np.sqrt(6))
-                px = (d0 - d2) / sqrt2
-                py = (2.0 * d1 - d0 - d2) / sqrt6
-                max_range = 4.0 / sqrt6
-                scale = 0.45 / max_range
-                pref_pos[:, 0] = px * scale + 0.5
-                pref_pos[:, 1] = py * scale + 0.5
-            else:
-                # 2D scatter: (dim0, dim1) mapped to [0,1]
-                pref_pos[:, 0] = (prefs[:, 0] + 1.0) * 0.5 if k > 0 else 0.5
-                pref_pos[:, 1] = (prefs[:, 1] + 1.0) * 0.5 if k > 1 else 0.5
+                vel_tex, vel_tex2 = vel_tex2, vel_tex
+                vel_fbo, vel_fbo2 = vel_fbo2, vel_fbo
 
-            vbo_pref_pos.write(pref_pos.tobytes())
+            # ── Causal trail pass ──
+            if sim.tracked.any():
+                tracked_mask = sim.tracked
+                n_tracked = tracked_mask.sum()
 
-            # Colors depend on pref_color_mode
-            pcm = params['pref_color_mode']
-            if pcm == 1:
-                d2 = prefs[:, 2] if k > 2 else np.zeros(sim.n, dtype=np.float32)
-                pref_col = np.zeros((sim.n, 3), dtype=np.float32)
-                pos_mask = d2 >= 0
-                neg_mask = ~pos_mask
-                pref_col[pos_mask, 0] = 1.0
-                pref_col[pos_mask, 1] = 1.0 - d2[pos_mask]
-                pref_col[pos_mask, 2] = 1.0 - d2[pos_mask]
-                pref_col[neg_mask, 0] = 1.0 + d2[neg_mask]
-                pref_col[neg_mask, 1] = 1.0 + d2[neg_mask]
-                pref_col[neg_mask, 2] = 1.0
-            elif pcm == 2:
-                h = (prefs[:, 0] + 1.0) * 0.5 if k > 0 else np.full(sim.n, 0.5)
-                s = (prefs[:, 1] + 1.0) * 0.35 + 0.3 if k > 1 else np.full(sim.n, 0.9)
-                v = (prefs[:, 2] + 1.0) * 0.35 + 0.3 if k > 2 else np.full(sim.n, 0.9)
-                s = np.clip(s, 0.0, 1.0).astype(np.float32)
-                v = np.clip(v, 0.0, 1.0).astype(np.float32)
-                h6 = h * 6.0
-                sector = h6.astype(np.int32) % 6
-                f = (h6 - np.floor(h6)).astype(np.float32)
-                p = v * (1.0 - s)
-                q = v * (1.0 - s * f)
-                t = v * (1.0 - s * (1.0 - f))
-                pref_col = np.zeros((sim.n, 3), dtype=np.float32)
-                for si, (r, g, b) in enumerate([(v,t,p),(q,v,p),(p,v,t),
-                                                 (p,q,v),(t,p,v),(v,p,q)]):
-                    m = sector == si
-                    pref_col[m, 0] = r[m]; pref_col[m, 1] = g[m]; pref_col[m, 2] = b[m]
-            else:
-                pref_col = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
-                if k < 3:
-                    c = np.full((sim.n, 3), 0.5, np.float32)
-                    c[:, :min(k, 3)] = pref_col[:, :min(k, 3)]
-                    pref_col = c
-            vbo_pref_col.write(pref_col.tobytes())
+                tracked_pos = positions[tracked_mask]
+                tracked_col = colors[tracked_mask]
+                vbo_causal_pos.orphan(n_tracked * 2 * 4)
+                vbo_causal_pos.write(tracked_pos.tobytes())
+                vbo_causal_col.orphan(n_tracked * 3 * 4)
+                vbo_causal_col.write(tracked_col.tobytes())
 
-            # Decay
-            pref_trail_fbo2.use()
-            ctx.clear(0, 0, 0)
-            ctx.blend_func = moderngl.ONE, moderngl.ZERO
-            pref_trail_tex.use(0)
-            prog_trail_decay['trail_tex'] = 0
-            prog_trail_decay['decay'] = params['trail_decay']
-            vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
+                causal_fbo2.use()
+                ctx.clear(0, 0, 0)
+                ctx.blend_func = moderngl.ONE, moderngl.ZERO
+                causal_tex.use(0)
+                prog_trail_decay['trail_tex'] = 0
+                prog_trail_decay['decay'] = params['trail_decay']
+                vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
 
-            # Splat
-            ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
-            prog_splat['viewport_offset'] = (0.0, 0.0)
-            prog_splat['viewport_scale'] = (1.0, 1.0)
-            prog_splat['view_center'] = (0.5, 0.5)
-            prog_splat['view_zoom'] = 1.0
-            prog_splat['point_size'] = params['point_size']
-            vao_pref_splat.render(moderngl.POINTS)
+                ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
+                prog_splat['viewport_offset'] = (0.0, 0.0)
+                prog_splat['viewport_scale'] = (1.0, 1.0)
+                prog_splat['view_center'] = splat_center
+                prog_splat['view_zoom'] = splat_zoom
+                prog_splat['point_size'] = params['point_size']
+                vao_causal_splat.render(moderngl.POINTS, vertices=n_tracked)
 
-            # Swap
-            pref_trail_tex, pref_trail_tex2 = pref_trail_tex2, pref_trail_tex
-            pref_trail_fbo, pref_trail_fbo2 = pref_trail_fbo2, pref_trail_fbo
+                causal_tex, causal_tex2 = causal_tex2, causal_tex
+                causal_fbo, causal_fbo2 = causal_fbo2, causal_fbo
 
-        # ── Particle memory trail pass (neighbor histogram for selected particle) ──
-        if cur_pref_view == 8:
-            if cur_pref_view != prev_pref_view:
-                for fbo in (pmem_trail_fbo, pmem_trail_fbo2):
+            # ── Pref-space trail pass (only when pref view is active) ──
+            cur_pref_view = params['right_view']
+            if cur_pref_view in (3, 4) and cur_pref_view != prev_pref_view:
+                for fbo in (pref_trail_fbo, pref_trail_fbo2):
                     fbo.use()
                     ctx.clear(0, 0, 0)
+            prev_pref_view = cur_pref_view
 
-            sel_idx = params['selected_particle']
-            n_pmem_pts = 0
-            if (sel_idx >= 0 and sel_idx < sim.n and sim.nbr_ids is not None):
-                # Get selected particle's neighbors
-                nbr_row = sim.nbr_ids[sel_idx]  # (n_nbr,)
-                if sim._valid_mask is not None:
-                    valid_row = sim._valid_mask[sel_idx]
-                    nbr_indices = nbr_row[valid_row]
-                else:
-                    nbr_indices = nbr_row
-                n_pmem_pts = len(nbr_indices)
+            if cur_pref_view in (3, 4):
+                prefs = sim.get_vis_prefs()
+                k = sim.k
+                pref_pos = np.zeros((sim.n, 2), dtype=np.float32)
 
-                if n_pmem_pts > 0:
-                    prefs = sim.get_vis_prefs()
-                    k = sim.k
-                    nbr_prefs = prefs[nbr_indices]  # (n_pts, K)
-
-                    # Isometric projection (same as Pref3D)
-                    d0 = nbr_prefs[:, 0] if k > 0 else np.zeros(n_pmem_pts, dtype=np.float32)
-                    d1 = nbr_prefs[:, 1] if k > 1 else np.zeros(n_pmem_pts, dtype=np.float32)
-                    d2 = nbr_prefs[:, 2] if k > 2 else np.zeros(n_pmem_pts, dtype=np.float32)
+                if cur_pref_view == 4:
+                    # Isometric projection of 3D pref cube viewed from (1,1,1) corner.
+                    d0 = prefs[:, 0] if k > 0 else np.zeros(sim.n, dtype=np.float32)
+                    d1 = prefs[:, 1] if k > 1 else np.zeros(sim.n, dtype=np.float32)
+                    d2 = prefs[:, 2] if k > 2 else np.zeros(sim.n, dtype=np.float32)
                     sqrt2 = np.float32(np.sqrt(2))
                     sqrt6 = np.float32(np.sqrt(6))
                     px = (d0 - d2) / sqrt2
                     py = (2.0 * d1 - d0 - d2) / sqrt6
                     max_range = 4.0 / sqrt6
                     scale = 0.45 / max_range
-                    pmem_pos = np.zeros((n_pmem_pts, 2), dtype=np.float32)
-                    pmem_pos[:, 0] = px * scale + 0.5
-                    pmem_pos[:, 1] = py * scale + 0.5
+                    pref_pos[:, 0] = px * scale + 0.5
+                    pref_pos[:, 1] = py * scale + 0.5
+                else:
+                    # 2D scatter: (dim0, dim1) mapped to [0,1]
+                    pref_pos[:, 0] = (prefs[:, 0] + 1.0) * 0.5 if k > 0 else 0.5
+                    pref_pos[:, 1] = (prefs[:, 1] + 1.0) * 0.5 if k > 1 else 0.5
 
-                    # Colors: RGB from prefs
-                    pmem_col = np.clip((nbr_prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
+                vbo_pref_pos.write(pref_pos.tobytes())
+
+                # Colors depend on pref_color_mode
+                pcm = params['pref_color_mode']
+                if pcm == 1:
+                    d2 = prefs[:, 2] if k > 2 else np.zeros(sim.n, dtype=np.float32)
+                    pref_col = np.zeros((sim.n, 3), dtype=np.float32)
+                    pos_mask = d2 >= 0
+                    neg_mask = ~pos_mask
+                    pref_col[pos_mask, 0] = 1.0
+                    pref_col[pos_mask, 1] = 1.0 - d2[pos_mask]
+                    pref_col[pos_mask, 2] = 1.0 - d2[pos_mask]
+                    pref_col[neg_mask, 0] = 1.0 + d2[neg_mask]
+                    pref_col[neg_mask, 1] = 1.0 + d2[neg_mask]
+                    pref_col[neg_mask, 2] = 1.0
+                elif pcm == 2:
+                    h = (prefs[:, 0] + 1.0) * 0.5 if k > 0 else np.full(sim.n, 0.5)
+                    s = (prefs[:, 1] + 1.0) * 0.35 + 0.3 if k > 1 else np.full(sim.n, 0.9)
+                    v = (prefs[:, 2] + 1.0) * 0.35 + 0.3 if k > 2 else np.full(sim.n, 0.9)
+                    s = np.clip(s, 0.0, 1.0).astype(np.float32)
+                    v = np.clip(v, 0.0, 1.0).astype(np.float32)
+                    h6 = h * 6.0
+                    sector = h6.astype(np.int32) % 6
+                    f = (h6 - np.floor(h6)).astype(np.float32)
+                    p = v * (1.0 - s)
+                    q = v * (1.0 - s * f)
+                    t = v * (1.0 - s * (1.0 - f))
+                    pref_col = np.zeros((sim.n, 3), dtype=np.float32)
+                    for si, (r, g, b) in enumerate([(v,t,p),(q,v,p),(p,v,t),
+                                                     (p,q,v),(t,p,v),(v,p,q)]):
+                        m = sector == si
+                        pref_col[m, 0] = r[m]; pref_col[m, 1] = g[m]; pref_col[m, 2] = b[m]
+                else:
+                    pref_col = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
                     if k < 3:
-                        c = np.full((n_pmem_pts, 3), 0.5, np.float32)
-                        c[:, :min(k, 3)] = pmem_col[:, :min(k, 3)]
-                        pmem_col = c
+                        c = np.full((sim.n, 3), 0.5, np.float32)
+                        c[:, :min(k, 3)] = pref_col[:, :min(k, 3)]
+                        pref_col = c
+                vbo_pref_col.write(pref_col.tobytes())
 
-                    vbo_pmem_pos.orphan(n_pmem_pts * 2 * 4)
-                    vbo_pmem_pos.write(pmem_pos.tobytes())
-                    vbo_pmem_col.orphan(n_pmem_pts * 3 * 4)
-                    vbo_pmem_col.write(pmem_col.tobytes())
+                # Decay
+                pref_trail_fbo2.use()
+                ctx.clear(0, 0, 0)
+                ctx.blend_func = moderngl.ONE, moderngl.ZERO
+                pref_trail_tex.use(0)
+                prog_trail_decay['trail_tex'] = 0
+                prog_trail_decay['decay'] = params['trail_decay']
+                vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
 
-            # Decay
-            pmem_trail_fbo2.use()
-            ctx.clear(0, 0, 0)
-            ctx.blend_func = moderngl.ONE, moderngl.ZERO
-            pmem_trail_tex.use(0)
-            prog_trail_decay['trail_tex'] = 0
-            prog_trail_decay['decay'] = params['trail_decay']
-            vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
-
-            # Splat (only if we have points)
-            if n_pmem_pts > 0:
+                # Splat
                 ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
                 prog_splat['viewport_offset'] = (0.0, 0.0)
                 prog_splat['viewport_scale'] = (1.0, 1.0)
                 prog_splat['view_center'] = (0.5, 0.5)
                 prog_splat['view_zoom'] = 1.0
                 prog_splat['point_size'] = params['point_size']
-                vao_pmem_splat.render(moderngl.POINTS, vertices=n_pmem_pts)
+                vao_pref_splat.render(moderngl.POINTS)
 
-                # Also splat the selected particle itself as a bright white marker
-                sel_pref = prefs[sel_idx:sel_idx+1]
-                d0s = sel_pref[:, 0] if k > 0 else np.zeros(1, dtype=np.float32)
-                d1s = sel_pref[:, 1] if k > 1 else np.zeros(1, dtype=np.float32)
-                d2s = sel_pref[:, 2] if k > 2 else np.zeros(1, dtype=np.float32)
-                spx = (d0s - d2s) / sqrt2
-                spy = (2.0 * d1s - d0s - d2s) / sqrt6
-                sel_pt = np.array([[spx[0] * scale + 0.5, spy[0] * scale + 0.5]], dtype=np.float32)
-                sel_pt_col = np.array([[1.0, 1.0, 1.0]], dtype=np.float32)
-                vbo_pmem_pos.orphan(1 * 2 * 4)
-                vbo_pmem_pos.write(sel_pt.tobytes())
-                vbo_pmem_col.orphan(1 * 3 * 4)
-                vbo_pmem_col.write(sel_pt_col.tobytes())
-                prog_splat['point_size'] = params['point_size'] + 4.0
-                vao_pmem_splat.render(moderngl.POINTS, vertices=1)
-                prog_splat['point_size'] = params['point_size']
+                # Swap
+                pref_trail_tex, pref_trail_tex2 = pref_trail_tex2, pref_trail_tex
+                pref_trail_fbo, pref_trail_fbo2 = pref_trail_fbo2, pref_trail_fbo
 
-            # Swap
-            pmem_trail_tex, pmem_trail_tex2 = pmem_trail_tex2, pmem_trail_tex
-            pmem_trail_fbo, pmem_trail_fbo2 = pmem_trail_fbo2, pmem_trail_fbo
+            # ── Particle memory trail pass (neighbor histogram for selected particle) ──
+            if cur_pref_view == 8:
+                if cur_pref_view != prev_pref_view:
+                    for fbo in (pmem_trail_fbo, pmem_trail_fbo2):
+                        fbo.use()
+                        ctx.clear(0, 0, 0)
 
-        # ── Force landscape computation (before trail accumulation) ──
-        rv = params['right_view']
-        force_rgb = None
-        if rv == 6:
-            sim.compute_force_landscape_grid()
-            G = params['grid_res']
-            if G != force_tex_size:
-                force_tex = ctx.texture((G, G), 3, dtype='f2')
-                force_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-                force_tex_size = G
+                sel_idx = params['selected_particle']
+                n_pmem_pts = 0
+                if (sel_idx >= 0 and sel_idx < sim.n and sim.nbr_ids is not None):
+                    # Get selected particle's neighbors
+                    nbr_row = sim.nbr_ids[sel_idx]  # (n_nbr,)
+                    if sim._valid_mask is not None:
+                        valid_row = sim._valid_mask[sel_idx]
+                        nbr_indices = nbr_row[valid_row]
+                    else:
+                        nbr_indices = nbr_row
+                    n_pmem_pts = len(nbr_indices)
 
-            fvm = params['force_vis_mode']
-            mag = sim._force_mag
-            mag = np.nan_to_num(mag, nan=0.0, posinf=0.0, neginf=0.0)
-            mag_max_val = mag.max()
-            if mag_max_val > 1e-12:
-                mag_norm = mag / mag_max_val
-            else:
-                mag_norm = np.zeros_like(mag)
+                    if n_pmem_pts > 0:
+                        prefs = sim.get_vis_prefs()
+                        k = sim.k
+                        nbr_prefs = prefs[nbr_indices]  # (n_pts, K)
 
-            force_rgb = np.zeros((G, G, 3), dtype=np.float16)
+                        # Isometric projection (same as Pref3D)
+                        d0 = nbr_prefs[:, 0] if k > 0 else np.zeros(n_pmem_pts, dtype=np.float32)
+                        d1 = nbr_prefs[:, 1] if k > 1 else np.zeros(n_pmem_pts, dtype=np.float32)
+                        d2 = nbr_prefs[:, 2] if k > 2 else np.zeros(n_pmem_pts, dtype=np.float32)
+                        sqrt2 = np.float32(np.sqrt(2))
+                        sqrt6 = np.float32(np.sqrt(6))
+                        px = (d0 - d2) / sqrt2
+                        py = (2.0 * d1 - d0 - d2) / sqrt6
+                        max_range = 4.0 / sqrt6
+                        scale = 0.45 / max_range
+                        pmem_pos = np.zeros((n_pmem_pts, 2), dtype=np.float32)
+                        pmem_pos[:, 0] = px * scale + 0.5
+                        pmem_pos[:, 1] = py * scale + 0.5
 
-            if fvm == 0:
-                max_pref_grid = sim._grid_max_pref
-                k_vis = min(sim.k, 3)
-                for d in range(k_vis):
-                    vals = max_pref_grid[:, :, d].copy()
-                    vals[vals < -1e30] = 0.0
-                    force_rgb[:, :, d] = (
-                        (vals + 1.0) * 0.5 * mag_norm
-                    ).astype(np.float16)
-            elif fvm == 1:
-                pref_opt = sim._force_pref
-                k_vis = min(sim.k, 3)
-                for d in range(k_vis):
-                    force_rgb[:, :, d] = (
-                        (pref_opt[:, :, d] + 1.0) * 0.5
-                    ).astype(np.float16)
-            elif fvm == 2:
-                direction = sim._force_dir
-                angle = np.arctan2(direction[:, :, 1], direction[:, :, 0])
-                hue = ((angle / (2.0 * np.pi)) % 1.0).astype(np.float32)
-                val = mag_norm.astype(np.float32)
-                h6 = hue * 6.0
-                sector = h6.astype(np.int32) % 6
-                f = (h6 - np.floor(h6)).astype(np.float32)
-                q = val * (1.0 - f)
-                t = val * f
-                for si, (r, g, b) in enumerate([
-                    (val, t, np.zeros_like(val)),
-                    (q, val, np.zeros_like(val)),
-                    (np.zeros_like(val), val, t),
-                    (np.zeros_like(val), q, val),
-                    (t, np.zeros_like(val), val),
-                    (val, np.zeros_like(val), q),
-                ]):
-                    m = sector == si
-                    force_rgb[m, 0] = r[m]
-                    force_rgb[m, 1] = g[m]
-                    force_rgb[m, 2] = b[m]
+                        # Colors: RGB from prefs
+                        pmem_col = np.clip((nbr_prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
+                        if k < 3:
+                            c = np.full((n_pmem_pts, 3), 0.5, np.float32)
+                            c[:, :min(k, 3)] = pmem_col[:, :min(k, 3)]
+                            pmem_col = c
 
-            force_tex.write(force_rgb.astype(np.float16).tobytes())
+                        vbo_pmem_pos.orphan(n_pmem_pts * 2 * 4)
+                        vbo_pmem_pos.write(pmem_pos.tobytes())
+                        vbo_pmem_col.orphan(n_pmem_pts * 3 * 4)
+                        vbo_pmem_col.write(pmem_col.tobytes())
 
-        # ── Force trail accumulation ──
-        if rv == 6:
-            # Decay
-            force_trail_fbo2.use()
-            ctx.clear(0, 0, 0)
-            ctx.blend_func = moderngl.ONE, moderngl.ZERO
-            force_trail_tex.use(0)
-            prog_trail_decay['trail_tex'] = 0
-            prog_trail_decay['decay'] = params['trail_decay']
-            vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
+                # Decay
+                pmem_trail_fbo2.use()
+                ctx.clear(0, 0, 0)
+                ctx.blend_func = moderngl.ONE, moderngl.ZERO
+                pmem_trail_tex.use(0)
+                prog_trail_decay['trail_tex'] = 0
+                prog_trail_decay['decay'] = params['trail_decay']
+                vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
 
-            # Blend new force texture on top
-            ctx.blend_func = moderngl.ONE, moderngl.ONE
-            force_tex.use(0)
-            prog_trail_decay['trail_tex'] = 0
-            prog_trail_decay['decay'] = 1.0
-            vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
+                # Splat (only if we have points)
+                if n_pmem_pts > 0:
+                    ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
+                    prog_splat['viewport_offset'] = (0.0, 0.0)
+                    prog_splat['viewport_scale'] = (1.0, 1.0)
+                    prog_splat['view_center'] = (0.5, 0.5)
+                    prog_splat['view_zoom'] = 1.0
+                    prog_splat['point_size'] = params['point_size']
+                    vao_pmem_splat.render(moderngl.POINTS, vertices=n_pmem_pts)
 
-            # Swap
-            force_trail_tex, force_trail_tex2 = force_trail_tex2, force_trail_tex
-            force_trail_fbo, force_trail_fbo2 = force_trail_fbo2, force_trail_fbo
+                    # Also splat the selected particle itself as a bright white marker
+                    sel_pref = prefs[sel_idx:sel_idx+1]
+                    d0s = sel_pref[:, 0] if k > 0 else np.zeros(1, dtype=np.float32)
+                    d1s = sel_pref[:, 1] if k > 1 else np.zeros(1, dtype=np.float32)
+                    d2s = sel_pref[:, 2] if k > 2 else np.zeros(1, dtype=np.float32)
+                    spx = (d0s - d2s) / sqrt2
+                    spy = (2.0 * d1s - d0s - d2s) / sqrt6
+                    sel_pt = np.array([[spx[0] * scale + 0.5, spy[0] * scale + 0.5]], dtype=np.float32)
+                    sel_pt_col = np.array([[1.0, 1.0, 1.0]], dtype=np.float32)
+                    vbo_pmem_pos.orphan(1 * 2 * 4)
+                    vbo_pmem_pos.write(sel_pt.tobytes())
+                    vbo_pmem_col.orphan(1 * 3 * 4)
+                    vbo_pmem_col.write(sel_pt_col.tobytes())
+                    prog_splat['point_size'] = params['point_size'] + 4.0
+                    vao_pmem_splat.render(moderngl.POINTS, vertices=1)
+                    prog_splat['point_size'] = params['point_size']
 
-            # ── EMA variance computation (CPU, on the force_rgb data) ──
-            G = params['grid_res']
-            decay = params['trail_decay']
-            alpha = 1.0 - decay  # weight of new sample
+                # Swap
+                pmem_trail_tex, pmem_trail_tex2 = pmem_trail_tex2, pmem_trail_tex
+                pmem_trail_fbo, pmem_trail_fbo2 = pmem_trail_fbo2, pmem_trail_fbo
 
-            # force_rgb was computed earlier in the Force texture section
-            # Convert to float32 for accumulation
-            x = force_rgb.astype(np.float32)
+            # ── Force landscape computation (before trail accumulation) ──
+            rv = params['right_view']
+            force_rgb = None
+            if rv == 6:
+                sim.compute_force_landscape_grid()
+                G = params['grid_res']
+                if G != force_tex_size:
+                    force_tex = ctx.texture((G, G), 3, dtype='f2')
+                    force_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+                    force_tex_size = G
 
-            if (force_ema_mean is None or
-                    force_ema_mean.shape[0] != G or force_ema_mean.shape[1] != G):
-                force_ema_mean = x.copy()
-                force_ema_var = np.zeros_like(x)
-            else:
-                diff = x - force_ema_mean
-                force_ema_mean = decay * force_ema_mean + alpha * x
-                force_ema_var = decay * (force_ema_var + alpha * diff * diff)
+                fvm = params['force_vis_mode']
+                mag = sim._force_mag
+                mag = np.nan_to_num(mag, nan=0.0, posinf=0.0, neginf=0.0)
+                mag_max_val = mag.max()
+                if mag_max_val > 1e-12:
+                    mag_norm = mag / mag_max_val
+                else:
+                    mag_norm = np.zeros_like(mag)
 
-            # Upload variance texture
-            if G != force_var_tex_size:
-                force_var_tex = ctx.texture((G, G), 3, dtype='f2')
-                force_var_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-                force_var_tex_size = G
+                force_rgb = np.zeros((G, G, 3), dtype=np.float16)
 
-            # Normalize variance for display
-            var_max = force_ema_var.max()
-            if var_max > 1e-12:
-                var_norm = (force_ema_var / var_max).astype(np.float16)
-            else:
-                var_norm = np.zeros((G, G, 3), dtype=np.float16)
-            force_var_tex.write(var_norm.tobytes())
+                if fvm == 0:
+                    max_pref_grid = sim._grid_max_pref
+                    k_vis = min(sim.k, 3)
+                    for d in range(k_vis):
+                        vals = max_pref_grid[:, :, d].copy()
+                        vals[vals < -1e30] = 0.0
+                        force_rgb[:, :, d] = (
+                            (vals + 1.0) * 0.5 * mag_norm
+                        ).astype(np.float16)
+                elif fvm == 1:
+                    pref_opt = sim._force_pref
+                    k_vis = min(sim.k, 3)
+                    for d in range(k_vis):
+                        force_rgb[:, :, d] = (
+                            (pref_opt[:, :, d] + 1.0) * 0.5
+                        ).astype(np.float16)
+                elif fvm == 2:
+                    direction = sim._force_dir
+                    angle = np.arctan2(direction[:, :, 1], direction[:, :, 0])
+                    hue = ((angle / (2.0 * np.pi)) % 1.0).astype(np.float32)
+                    val = mag_norm.astype(np.float32)
+                    h6 = hue * 6.0
+                    sector = h6.astype(np.int32) % 6
+                    f = (h6 - np.floor(h6)).astype(np.float32)
+                    q = val * (1.0 - f)
+                    t = val * f
+                    for si, (r, g, b) in enumerate([
+                        (val, t, np.zeros_like(val)),
+                        (q, val, np.zeros_like(val)),
+                        (np.zeros_like(val), val, t),
+                        (np.zeros_like(val), q, val),
+                        (t, np.zeros_like(val), val),
+                        (val, np.zeros_like(val), q),
+                    ]):
+                        m = sector == si
+                        force_rgb[m, 0] = r[m]
+                        force_rgb[m, 1] = g[m]
+                        force_rgb[m, 2] = b[m]
+
+                force_tex.write(force_rgb.astype(np.float16).tobytes())
+
+            # ── Force trail accumulation ──
+            if rv == 6:
+                # Decay
+                force_trail_fbo2.use()
+                ctx.clear(0, 0, 0)
+                ctx.blend_func = moderngl.ONE, moderngl.ZERO
+                force_trail_tex.use(0)
+                prog_trail_decay['trail_tex'] = 0
+                prog_trail_decay['decay'] = params['trail_decay']
+                vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
+
+                # Blend new force texture on top
+                ctx.blend_func = moderngl.ONE, moderngl.ONE
+                force_tex.use(0)
+                prog_trail_decay['trail_tex'] = 0
+                prog_trail_decay['decay'] = 1.0
+                vao_trail_decay.render(moderngl.TRIANGLE_STRIP)
+
+                # Swap
+                force_trail_tex, force_trail_tex2 = force_trail_tex2, force_trail_tex
+                force_trail_fbo, force_trail_fbo2 = force_trail_fbo2, force_trail_fbo
+
+                # ── EMA variance computation (CPU, on the force_rgb data) ──
+                G = params['grid_res']
+                decay = params['trail_decay']
+                alpha = 1.0 - decay  # weight of new sample
+
+                # force_rgb was computed earlier in the Force texture section
+                # Convert to float32 for accumulation
+                x = force_rgb.astype(np.float32)
+
+                if (force_ema_mean is None or
+                        force_ema_mean.shape[0] != G or force_ema_mean.shape[1] != G):
+                    force_ema_mean = x.copy()
+                    force_ema_var = np.zeros_like(x)
+                else:
+                    diff = x - force_ema_mean
+                    force_ema_mean = decay * force_ema_mean + alpha * x
+                    force_ema_var = decay * (force_ema_var + alpha * diff * diff)
+
+                # Upload variance texture
+                if G != force_var_tex_size:
+                    force_var_tex = ctx.texture((G, G), 3, dtype='f2')
+                    force_var_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+                    force_var_tex_size = G
+
+                # Normalize variance for display
+                var_max = force_ema_var.max()
+                if var_max > 1e-12:
+                    var_norm = (force_ema_var / var_max).astype(np.float16)
+                else:
+                    var_norm = np.zeros((G, G, 3), dtype=np.float16)
+                force_var_tex.write(var_norm.tobytes())
 
         # ── Screen rendering ──
         ctx.screen.use()
@@ -1582,7 +1598,7 @@ def run():
 
         # Status
         imgui.text(f"Status: {status}")
-        imgui.text(f"Step: {sim.step_count}  FPS: {fps:.0f}")
+        imgui.text(f"Step: {sim.step_count}  FPS: {fps:.0f}  Steps/s: {steps_per_sec:.0f}")
         if params['physics_engine'] in (4, 5):
             imgui.text(f"Sim: {t_sim*1000:.1f}ms  "
                        f"dep: {sim._t_deposit*1000:.2f}ms  "
@@ -1817,6 +1833,14 @@ def run():
                 changed, v = imgui.checkbox("Reuse Neighbors", params['reuse_neighbors'])
                 if changed:
                     params['reuse_neighbors'] = v
+            imgui.set_next_item_width(120)
+            changed, v = imgui.input_int("Render Every N Steps", params['render_every'], 1, 10)
+            if changed:
+                params['render_every'] = max(1, v)
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Draw one frame every N steps to see raw sim speed.\n"
+                                  "Every step still recomputes neighbors.\n"
+                                  "Large N makes the window slow to respond.")
             changed, v = imgui.drag_float("Repulsion", params['repulsion'], 0.0001, 0.0, 0.02, "%.10g")
             if changed and abs(v - params['repulsion']) > 1e-15:
                 params['repulsion'] = v
@@ -2260,11 +2284,15 @@ def run():
         now = time.perf_counter()
         if now - fps_time >= 1.0:
             fps = frame_count / (now - fps_time)
+            # Clamp at 0: Reset sets step_count back to 0 mid-window
+            steps_per_sec = max(0, sim.step_count - sps_step_count) / (now - fps_time)
+            sps_step_count = sim.step_count
             frame_count = 0
             fps_time = now
 
         glfw.set_window_title(window,
-            f"Particles [{status}] Step:{sim.step_count} FPS:{fps:.0f}")
+            f"Particles [{status}] Step:{sim.step_count} FPS:{fps:.0f} "
+            f"Steps/s:{steps_per_sec:.0f}")
 
     # ── Cleanup ──
     stop_recording()

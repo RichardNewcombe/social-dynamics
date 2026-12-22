@@ -1,0 +1,445 @@
+"""
+Minimal real-time viewer. Left: particles in space. Right: fading trails, or
+the 3D preference space with each particle at its preference vector,
+coloured by how much it moves (see movestats.py).
+
+    python -m sim_minimal
+
+Keys:
+  Space pause, R reset, Q/Esc quit
+  Up/Down     render every N steps (+1 / -1, hold to repeat)
+  P           right panel: trails <-> 3D preference space
+  C           left panel colours: preferences <-> movement measure
+  M           movement measure: spread / confinement / speed
+  [ / ]       movement window W (halve / double, in steps)
+  O           3D auto-rotate on/off (drag in the right panel to rotate)
+  Axes are labelled +p0/-p0 etc. at each end (p0 red, p1 green, p2 blue)
+Window title shows the step count, speed and the colour scale.
+"""
+
+import time
+import glfw
+import moderngl
+import numpy as np
+
+from . import sim, fast
+from .movestats import MoveStats, MODES, colors_for
+
+TRAIL_DECAY = 0.98
+POINT_SIZE = 3.0
+PREF_POINT_SIZE = 6.0
+
+POINT_VERT = '''
+#version 410 core
+in vec2 in_pos;
+in vec3 in_color;
+out vec3 v_color;
+void main() {
+    gl_Position = vec4(in_pos * 2.0 - 1.0, 0.0, 1.0);
+    gl_PointSize = %.1f;
+    v_color = in_color;
+}
+''' % POINT_SIZE
+
+DOT_FRAG = '''
+#version 410 core
+in vec3 v_color;
+out vec4 fragColor;
+void main() {
+    vec2 pc = gl_PointCoord * 2.0 - 1.0;
+    if (dot(pc, pc) > 1.0) discard;
+    fragColor = vec4(v_color, 1.0);
+}
+'''
+
+SPLAT_FRAG = '''
+#version 410 core
+in vec3 v_color;
+out vec4 fragColor;
+void main() {
+    vec2 pc = gl_PointCoord * 2.0 - 1.0;
+    float a = 1.0 - dot(pc, pc);
+    if (a < 0.0) discard;
+    fragColor = vec4(v_color * a, a);
+}
+'''
+
+QUAD_VERT = '''
+#version 410 core
+in vec2 in_pos;
+out vec2 v_uv;
+void main() {
+    gl_Position = vec4(in_pos, 0.0, 1.0);
+    v_uv = in_pos * 0.5 + 0.5;
+}
+'''
+
+# mode 0: decay the trail; mode 1: display it with an HDR clamp
+QUAD_FRAG = '''
+#version 410 core
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D tex;
+uniform float decay;
+uniform int mode;
+void main() {
+    vec3 c = texture(tex, v_uv).rgb;
+    if (mode == 0) { c *= decay; }
+    else { float m = max(c.r, max(c.g, c.b)); if (m > 1.0) c /= m; }
+    fragColor = vec4(c, 1.0);
+}
+'''
+
+# 3D preference space: points and axis lines through one camera matrix
+VERT_3D = '''
+#version 410 core
+in vec3 in_p;
+in vec3 in_color;
+uniform mat4 mvp;
+out vec3 v_color;
+void main() {
+    gl_Position = mvp * vec4(in_p, 1.0);
+    gl_PointSize = %.1f;
+    v_color = in_color;
+}
+''' % PREF_POINT_SIZE
+
+LINE_FRAG = '''
+#version 410 core
+in vec3 v_color;
+out vec4 fragColor;
+void main() { fragColor = vec4(v_color, 1.0); }
+'''
+
+
+def axes_geometry():
+    """Cube [-1,1]^3 in grey, plus axes through the origin coloured like the
+    preference colours (dim0 red, dim1 green, dim2 blue). Bright half of
+    each axis is the positive side."""
+    verts, cols = [], []
+    grey = (0.3, 0.3, 0.3)
+    for a in range(3):
+        for s1 in (-1, 1):
+            for s2 in (-1, 1):
+                p, q = [0, 0, 0], [0, 0, 0]
+                b, c = [d for d in range(3) if d != a]
+                p[a], q[a] = -1, 1
+                p[b] = q[b] = s1
+                p[c] = q[c] = s2
+                verts += [p, q]
+                cols += [grey, grey]
+    for a in range(3):
+        bright = [0.0, 0.0, 0.0]
+        bright[a] = 1.0
+        dim = [x * 0.35 for x in bright]
+        neg, zero, pos = [0, 0, 0], [0, 0, 0], [0, 0, 0]
+        neg[a], pos[a] = -1.25, 1.25
+        verts += [neg, zero, zero, pos]
+        cols += [dim, dim, bright, bright]
+    return np.array(verts, 'f4'), np.array(cols, 'f4')
+
+
+# Axis-end labels: text quads drawn flat on the screen at projected points
+LABEL_VERT = '''
+#version 410 core
+in vec2 in_pos;
+in vec2 in_uv;
+in vec3 in_color;
+out vec2 v_uv;
+out vec3 v_color;
+void main() {
+    gl_Position = vec4(in_pos, 0.0, 1.0);
+    v_uv = in_uv;
+    v_color = in_color;
+}
+'''
+
+LABEL_FRAG = '''
+#version 410 core
+in vec2 v_uv;
+in vec3 v_color;
+out vec4 fragColor;
+uniform sampler2D tex;
+void main() {
+    float a = texture(tex, v_uv).r;
+    if (a < 0.02) discard;
+    fragColor = vec4(v_color, a);
+}
+'''
+
+LABEL_DIST = 1.42   # labels sit just beyond the axis ends (axes reach 1.25)
+
+
+def make_labels(ctx, px):
+    """Render '+p0', '-p0', ... into one texture strip (one label per row).
+    Returns the texture, the label list [(text, 3D anchor, colour)], and the
+    size of one label cell in pixels."""
+    from PIL import Image, ImageDraw, ImageFont
+    font = ImageFont.load_default(size=px)
+    labels = []
+    for a in range(3):
+        for sign, scale in (('+', 1.0), ('-', 0.8)):
+            anchor = [0.0, 0.0, 0.0]
+            anchor[a] = LABEL_DIST if sign == '+' else -LABEL_DIST
+            colour = [0.0, 0.0, 0.0]
+            colour[a] = scale
+            if a == 2:              # pure blue is hard to read on black
+                colour = [0.35 * scale, 0.55 * scale, 1.0 * scale]
+            labels.append((f'{sign}p{a}', anchor, colour))
+    boxes = [font.getbbox(t) for t, _, _ in labels]
+    w = max(b[2] for b in boxes) + 6
+    h = max(b[3] for b in boxes) + 6
+    img = Image.new('L', (w, h * len(labels)))
+    draw = ImageDraw.Draw(img)
+    for i, (t, _, _) in enumerate(labels):
+        draw.text((3, i * h + 3), t, fill=255, font=font)
+    tex = ctx.texture(img.size, 1, img.tobytes())
+    tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    return tex, labels, w, h
+
+
+def label_quads(labels, mvp_t, cell_w, cell_h, vp_w, vp_h):
+    """Two triangles per label, centred on its projected 3D anchor.
+    Image row 0 is texture v = 0, so the top of each label is its smaller v."""
+    m = mvp_t.T.astype(np.float64)
+    n = len(labels)
+    hx, hy = cell_w / vp_w, cell_h / vp_h      # half-size in NDC (= px / (vp/2))
+    out = []
+    for i, (_, anchor, col) in enumerate(labels):
+        c = m @ np.array([*anchor, 1.0])
+        x, y = c[0] / c[3], c[1] / c[3]
+        v_top, v_bot = i / n, (i + 1) / n
+        tl = (x - hx, y + hy, 0.0, v_top)
+        tr = (x + hx, y + hy, 1.0, v_top)
+        bl = (x - hx, y - hy, 0.0, v_bot)
+        br = (x + hx, y - hy, 1.0, v_bot)
+        for v in (tl, bl, tr, tr, bl, br):
+            out.append((*v, *col))
+    return np.array(out, 'f4')
+
+
+def camera(yaw, pitch, aspect):
+    """Perspective camera looking at the origin; returns the matrix
+    transposed, ready to upload (OpenGL wants column-major)."""
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    ry = np.array([[cy, 0, sy, 0], [0, 1, 0, 0], [-sy, 0, cy, 0], [0, 0, 0, 1]])
+    rx = np.array([[1, 0, 0, 0], [0, cp, -sp, 0], [0, sp, cp, 0], [0, 0, 0, 1]])
+    view = np.eye(4)
+    view[2, 3] = -5.5
+    f = 1.0 / np.tan(np.radians(35) / 2)
+    near, far = 0.1, 20.0
+    proj = np.array([[f / aspect, 0, 0, 0], [0, f, 0, 0],
+                     [0, 0, (far + near) / (near - far), 2 * far * near / (near - far)],
+                     [0, 0, -1, 0]])
+    return (proj @ view @ rx @ ry).T.astype('f4')
+
+
+def main():
+    if not glfw.init():
+        raise RuntimeError("Failed to initialize GLFW")
+    if glfw.get_monitors():
+        screen = glfw.get_video_mode(glfw.get_primary_monitor()).size
+        h = min(screen.height - 130, (screen.width - 20) // 2)
+    else:
+        h = 700   # no monitor reported (e.g. display asleep)
+    glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 4)
+    glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 1)
+    glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+    glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, glfw.TRUE)
+    glfw.window_hint(glfw.DEPTH_BITS, 24)
+    window = glfw.create_window(2 * h, h, "sim_minimal", None, None)
+    glfw.make_context_current(window)
+    glfw.swap_interval(0)
+    fb_w, fb_h = glfw.get_framebuffer_size(window)
+    ctx = moderngl.create_context(require=410)
+
+    # Particle buffers (colour = first 3 prefs mapped to RGB; prefs never change)
+    pos, prefs = sim.init()
+    stats = MoveStats(pos)
+    colors = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
+    vbo_pos = ctx.buffer(pos.astype(np.float32).tobytes())
+    vbo_col = ctx.buffer(colors.tobytes())
+    vbo_move = ctx.buffer(reserve=sim.N * 3 * 4)        # movement colours
+    vbo_pref = ctx.buffer(prefs[:, :3].astype(np.float32).tobytes())
+    dots = ctx.program(vertex_shader=POINT_VERT, fragment_shader=DOT_FRAG)
+    splat = ctx.program(vertex_shader=POINT_VERT, fragment_shader=SPLAT_FRAG)
+    vao_dots = ctx.vertex_array(dots, [(vbo_pos, '2f', 'in_pos'), (vbo_col, '3f', 'in_color')])
+    vao_dots_move = ctx.vertex_array(dots, [(vbo_pos, '2f', 'in_pos'), (vbo_move, '3f', 'in_color')])
+    vao_splat = ctx.vertex_array(splat, [(vbo_pos, '2f', 'in_pos'), (vbo_col, '3f', 'in_color')])
+
+    prog_3d = ctx.program(vertex_shader=VERT_3D, fragment_shader=DOT_FRAG)
+    prog_line = ctx.program(vertex_shader=VERT_3D, fragment_shader=LINE_FRAG)
+    vao_pref = ctx.vertex_array(prog_3d, [(vbo_pref, '3f', 'in_p'), (vbo_move, '3f', 'in_color')])
+    ax_v, ax_c = axes_geometry()
+    vao_axes = ctx.vertex_array(prog_line, [(ctx.buffer(ax_v.tobytes()), '3f', 'in_p'),
+                                            (ctx.buffer(ax_c.tobytes()), '3f', 'in_color')])
+    retina = fb_w / glfw.get_window_size(window)[0]
+    label_tex, labels, cell_w, cell_h = make_labels(ctx, int(15 * retina))
+    prog_label = ctx.program(vertex_shader=LABEL_VERT, fragment_shader=LABEL_FRAG)
+    prog_label['tex'] = 1
+    vbo_label = ctx.buffer(reserve=len(labels) * 6 * 7 * 4)
+    vao_label = ctx.vertex_array(prog_label, [(vbo_label, '2f 2f 3f', 'in_pos', 'in_uv', 'in_color')])
+
+    quad = ctx.program(vertex_shader=QUAD_VERT, fragment_shader=QUAD_FRAG)
+    quad_vbo = ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], dtype='f4').tobytes())
+    vao_quad = ctx.vertex_array(quad, [(quad_vbo, '2f', 'in_pos')])
+    quad['tex'] = 0
+    quad['decay'] = TRAIL_DECAY
+
+    # Ping-pong half-float trail textures
+    def make_trail():
+        tex = ctx.texture((fb_w // 2, fb_h), 3, dtype='f2')
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        return tex, ctx.framebuffer(color_attachments=[tex])
+    trail, trail2 = make_trail(), make_trail()
+    for _, fbo in (trail, trail2):
+        fbo.use()
+        ctx.clear(0, 0, 0)
+    ctx.enable(moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
+
+    state = dict(running=True, render_every=1, reset=False, pref_view=True,
+                 color_move=False, mode=0, rotate=True,
+                 yaw=np.radians(35), pitch=np.radians(20), drag=None)
+
+    def on_key(win, key, scancode, action, mods):
+        if action == glfw.REPEAT and key in (glfw.KEY_UP, glfw.KEY_DOWN):
+            action = glfw.PRESS  # holding Up/Down keeps stepping
+        if action != glfw.PRESS:
+            return
+        if key == glfw.KEY_SPACE:
+            state['running'] = not state['running']
+        elif key == glfw.KEY_R:
+            state['reset'] = True
+        elif key == glfw.KEY_UP:
+            state['render_every'] += 1
+        elif key == glfw.KEY_DOWN:
+            state['render_every'] = max(1, state['render_every'] - 1)
+        elif key == glfw.KEY_P:
+            state['pref_view'] = not state['pref_view']
+        elif key == glfw.KEY_C:
+            state['color_move'] = not state['color_move']
+        elif key == glfw.KEY_M:
+            state['mode'] = (state['mode'] + 1) % len(MODES)
+        elif key == glfw.KEY_LEFT_BRACKET:
+            stats.window = max(10, stats.window // 2)
+        elif key == glfw.KEY_RIGHT_BRACKET:
+            stats.window = min(20000, stats.window * 2)
+        elif key == glfw.KEY_O:
+            state['rotate'] = not state['rotate']
+        elif key in (glfw.KEY_Q, glfw.KEY_ESCAPE):
+            glfw.set_window_should_close(win, True)
+    glfw.set_key_callback(window, on_key)
+
+    # Drag in the right panel to rotate the 3D view
+    def on_button(win, button, action, mods):
+        if button != glfw.MOUSE_BUTTON_LEFT:
+            return
+        x, y = glfw.get_cursor_pos(win)
+        if action == glfw.PRESS and x > glfw.get_window_size(win)[0] / 2:
+            state['drag'] = (x, y)
+        elif action == glfw.RELEASE:
+            state['drag'] = None
+    glfw.set_mouse_button_callback(window, on_button)
+
+    def on_cursor(win, x, y):
+        if state['drag'] is not None:
+            x0, y0 = state['drag']
+            state['yaw'] += (x - x0) * 0.01
+            state['pitch'] = float(np.clip(state['pitch'] + (y - y0) * 0.01, -1.5, 1.5))
+            state['drag'] = (x, y)
+    glfw.set_cursor_pos_callback(window, on_cursor)
+
+    step_count = 0
+    frames, fps, sps = 0, 0.0, 0.0
+    t_window, steps_window = time.perf_counter(), 0
+    t_last = time.perf_counter()
+    lo = hi = 0.0
+
+    while not glfw.window_should_close(window):
+        glfw.poll_events()
+        if state['reset']:
+            pos, _ = sim.init()
+            stats.reset(pos)
+            vbo_pos.write(pos.astype(np.float32).tobytes())
+            step_count, state['reset'] = 0, False
+            for _, fbo in (trail, trail2):
+                fbo.use()
+                ctx.clear(0, 0, 0)
+
+        # Every step updates the movement stats and the trail image (decay
+        # into trail2, splat on top, swap); only presenting to the screen is
+        # skipped for render_every > 1, so it all looks the same at any speed.
+        if state['running']:
+            for _ in range(state['render_every']):
+                new_pos = fast.step(pos, prefs)
+                stats.update(pos, new_pos)
+                pos = new_pos
+                step_count += 1
+                vbo_pos.write(pos.astype(np.float32).tobytes())
+                trail2[1].use()
+                ctx.blend_func = moderngl.ONE, moderngl.ZERO
+                trail[0].use(0)
+                quad['mode'] = 0
+                vao_quad.render(moderngl.TRIANGLE_STRIP)
+                ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
+                vao_splat.render(moderngl.POINTS)
+                trail, trail2 = trail2, trail
+
+        mode = MODES[state['mode']]
+        if state['pref_view'] or state['color_move']:
+            move_col, lo, hi = colors_for(stats.value(mode), mode)
+            vbo_move.write(move_col.tobytes())
+
+        now = time.perf_counter()
+        if state['rotate'] and state['drag'] is None:
+            state['yaw'] += np.radians(12) * (now - t_last)
+        t_last = now
+
+        # Screen: particles left; trails or 3D preference space right
+        ctx.screen.use()
+        ctx.viewport = (0, 0, fb_w, fb_h)
+        ctx.clear(0, 0, 0)
+        ctx.viewport = (0, 0, fb_w // 2, fb_h)
+        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        (vao_dots_move if state['color_move'] else vao_dots).render(moderngl.POINTS)
+        ctx.viewport = (fb_w // 2, 0, fb_w // 2, fb_h)
+        ctx.blend_func = moderngl.ONE, moderngl.ZERO
+        if state['pref_view']:
+            mvp = camera(state['yaw'], state['pitch'], (fb_w // 2) / fb_h).tobytes()
+            prog_3d['mvp'].write(mvp)
+            prog_line['mvp'].write(mvp)
+            ctx.enable(moderngl.DEPTH_TEST)
+            vao_axes.render(moderngl.LINES)
+            vao_pref.render(moderngl.POINTS)
+            ctx.disable(moderngl.DEPTH_TEST)
+            vbo_label.write(label_quads(labels, np.frombuffer(mvp, 'f4').reshape(4, 4),
+                                        cell_w, cell_h, fb_w // 2, fb_h).tobytes())
+            label_tex.use(1)
+            ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+            vao_label.render(moderngl.TRIANGLES)
+        else:
+            trail[0].use(0)
+            quad['mode'] = 1
+            vao_quad.render(moderngl.TRIANGLE_STRIP)
+        glfw.swap_buffers(window)
+
+        frames += 1
+        if now - t_window >= 1.0:
+            fps = frames / (now - t_window)
+            sps = max(0, step_count - steps_window) / (now - t_window)
+            frames, t_window, steps_window = 0, now, step_count
+        status = "running" if state['running'] else "paused"
+        title = (f"sim_minimal [{status}]  step {step_count}  "
+                 f"render every {state['render_every']}  "
+                 f"FPS {fps:.0f}  steps/s {sps:.0f}")
+        if state['pref_view'] or state['color_move']:
+            title += (f"  |  colour: {mode}, W={stats.window}, "
+                      f"purple {lo:.3g} .. yellow {hi:.3g}")
+        glfw.set_window_title(window, title)
+
+    glfw.terminate()
+
+
+if __name__ == '__main__':
+    main()

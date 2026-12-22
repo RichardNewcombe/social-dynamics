@@ -26,6 +26,7 @@ params = dict(
     n_neighbors=21,
     step_size=0.005,
     steps_per_frame=1,
+    render_every=1,         # render one frame every N steps (all N steps use fresh neighbors)
     repulsion=0.0,
     dir_memory=0.0,
     static_fraction=0.0,    # fraction [0,1] of particles held fixed (no position update);
