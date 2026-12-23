@@ -93,6 +93,29 @@ def main():
         check(f"{name}: {'jumbled' if nudged else 'random'} starts end as the ring", good >= need,
               f'({good:.0%} of {starts}, median match {np.median(s[:, 0]):.3f}, '
               f'size x{np.median(s[:, 1]):.2f})')
+    # the live world shown by the viewer (python -m sim_shapes --rings)
+    from .world import RingWorld, RINGS, STEP
+    worst = 0.0
+    for name in RINGS:
+        w = RingWorld(name, copies=2)
+        x, w.rule = w.pos.copy(), 'softmax'
+        w.step()
+        worst = max(worst, np.abs(w.pos - run(x, w.values, 1, STEP * w.spacing, w.tau, w.n_nbr)).max())
+    check('viewer: a softmax step equals the rule above', worst < 1e-12, f'(max diff {worst:.0e})')
+    w = RingWorld()
+    w.pos, w.spacing = 0.5 + shrink * (w.pos - 0.5), shrink * w.spacing
+    x = w.pos.copy()
+    w.step()
+    err = np.abs(w.pos - run_original(x, w.values, 1, STEP * w.spacing, w.n_nbr)).max()
+    check('viewer: an original step equals sim_minimal', err < 1e-8, f'(max diff {err:.0e})')
+    found = {}
+    for separate in (True, False):
+        w = RingWorld(copies=10, separate=separate)
+        for _ in range(3000):
+            w.step()
+        found[separate] = len(w.copies()[1])
+    check('viewer: 10 separate copies make rings, a mixed crowd does not',
+          found[True] >= 6 and found[False] == 0, f'({found[True]} and {found[False]} of 10)')
     return 0 if ok else 1
 
 

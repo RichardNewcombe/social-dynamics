@@ -4,12 +4,18 @@ Shape builder: particles whose preferences ARE a shape (see core.py).
     python -m sim_shapes                    smiley, 21 nearest neighbours
     python -m sim_shapes --word RICHARD     spell something
     python -m sim_shapes --shape knot --particles 4000 --seed 3
+    python -m sim_shapes --rings            start with the trained rings
 
 Left: the particles in space. Right: the target, i.e. the preferences
 themselves. A particle has the same colour in both, so a complete copy on the
 left shows the same colours in the same places as the right.
 
+G switches to the trained rings (sim_rings): the minimal pull/push rule with
+fixed, trained preference values. There the right side is only where each
+particle belongs; the particles know neither that nor any distance.
+
 Everything is in the clickable panel. Shortcuts:
+  G     program: shape builder <-> trained rings
   Space pause, R restart, X scatter a third, Q/Esc quit, H hide the panel
   1-6   shape: smiley, circle, square, word, knot, random
   N     partners: nearest -> most similar met so far -> random pairs
@@ -19,6 +25,8 @@ Everything is in the clickable panel. Shortcuts:
   D     world: flat (2D) <-> solid (3D)
   C     colour by preference <-> by copy of the shape
   Up/Down  steps per drawn frame
+With the rings: 1-4 set of values, [ ] fewer / more copies, S strangers,
+  M copies start separate <-> mixed, L one leader <-> softmax
 Drag to rotate a 3D view, scroll to zoom the left view.
 """
 
@@ -33,6 +41,7 @@ import moderngl
 from sim_minimal.__main__ import VERT_3D, DOT_FRAG, LINE_FRAG, axes_geometry, camera
 from . import shapes
 from .core import World, PARTNERS, LENGTHS
+from sim_rings.world import RingWorld, RINGS, RULES, MAX_COPIES
 
 POINT = VERT_3D.replace('gl_PointSize = 6.0;', 'gl_PointSize = size;').replace(
     'uniform mat4 mvp;', 'uniform mat4 mvp;\nuniform float size;')
@@ -40,6 +49,7 @@ assert 'gl_PointSize = size' in POINT
 NEIGHBOURS = (6, 10, 15, 21, 30, 40, 60, 80, 120, 160, 200)
 STRANGERS = (0, 1, 2, 4)
 NAMES = list(shapes.SHAPES)
+RING_NAMES = list(RINGS)
 MEASURE_EVERY = 0.5    # seconds between fits of the target (a few ms each)
 
 
@@ -76,6 +86,7 @@ def main():
     ap.add_argument('--word', help='text to spell (implies --shape word)')
     ap.add_argument('--particles', type=int, default=2000)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--rings', action='store_true', help='start with the trained rings')
     args = ap.parse_args()
     if args.particles < 300:
         ap.error('--particles must be at least 300')
@@ -83,13 +94,29 @@ def main():
     st = dict(shape=args.shape or ('word' if args.word else 'smiley'),
               word=args.word or 'HELLO', running=True, every=1, restart=False,
               rebuild=False, scatter=False, by_copy=False, rotate=True, panel=True,
-              yaw=np.radians(35), pitch=np.radians(20), zoom=1.0, drag=None, note='')
+              yaw=np.radians(35), pitch=np.radians(20), zoom=1.0, drag=None, note='',
+              new_view=False)
 
     def target():
         rng = np.random.default_rng(args.seed)
         return shapes.make(st['shape'], args.particles, rng, st['word'])
 
-    world = World(target(), seed=args.seed)
+    builder, rings = World(target(), seed=args.seed), RingWorld(seed=args.seed)
+    world = rings if args.rings else builder
+    every = {id(builder): 1, id(rings): 10}        # the rings take small steps
+    st['every'] = every[id(world)]
+
+    def switch():
+        nonlocal world
+        every[id(world)] = st['every']
+        world = builder if world is rings else rings
+        st.update(every=every[id(world)], zoom=1.0, new_view=True, note='')
+
+    def set_rings(name=None, copies=None, separate=None):
+        rings.n_copies = copies or rings.n_copies
+        rings.separate = rings.separate if separate is None else separate
+        rings.load(name) if name else rings.reset()
+        st['new_view'] = True
 
     if not glfw.init():
         raise RuntimeError('Failed to initialize GLFW')
@@ -108,7 +135,7 @@ def main():
     glfw.swap_interval(0)
     ctx = moderngl.create_context(require=410)
 
-    n = args.particles
+    n = max(args.particles, MAX_COPIES * 200)      # room for the largest ring set
     buf_pos, buf_col, buf_pref, buf_prefcol = (ctx.buffer(reserve=n * 12) for _ in range(4))
     points = ctx.program(vertex_shader=POINT, fragment_shader=DOT_FRAG)
     lines = ctx.program(vertex_shader=VERT_3D, fragment_shader=LINE_FRAG)
@@ -134,6 +161,9 @@ def main():
             st['every'] = min(st['every'] + 1, 50)
         elif key == glfw.KEY_DOWN:
             st['every'] = max(st['every'] - 1, 1)
+        elif world is rings and key in (glfw.KEY_LEFT_BRACKET, glfw.KEY_RIGHT_BRACKET):
+            by = 1 if key == glfw.KEY_RIGHT_BRACKET else -1
+            set_rings(copies=int(np.clip(rings.n_copies + by, 1, MAX_COPIES)))
         elif key == glfw.KEY_LEFT_BRACKET:
             world.n_nbr = max([k for k in NEIGHBOURS if k < world.n_nbr], default=NEIGHBOURS[0])
         elif key == glfw.KEY_RIGHT_BRACKET:
@@ -148,20 +178,29 @@ def main():
             st['scatter'] = True
         elif key == glfw.KEY_H:
             st['panel'] = not st['panel']
-        elif key == glfw.KEY_N:
-            world.partners = cycle(PARTNERS, world.partners)
+        elif key == glfw.KEY_G:
+            switch()
         elif key == glfw.KEY_S:
             world.strangers = min([s for s in STRANGERS if s > world.strangers], default=0)
+        elif key == glfw.KEY_C:
+            st['by_copy'], st['fresh'] = not st['by_copy'], True
+        elif key in (glfw.KEY_Q, glfw.KEY_ESCAPE):
+            glfw.set_window_should_close(win, True)
+        elif world is rings:                       # the rest differs per program
+            if key == glfw.KEY_M:
+                set_rings(separate=not rings.separate)
+            elif key == glfw.KEY_L:
+                rings.rule = cycle(RULES, rings.rule)
+            elif glfw.KEY_1 <= key < glfw.KEY_1 + len(RING_NAMES):
+                set_rings(RING_NAMES[key - glfw.KEY_1])
+        elif key == glfw.KEY_N:
+            world.partners = cycle(PARTNERS, world.partners)
         elif key == glfw.KEY_L:
             world.length = cycle(LENGTHS, world.length)
         elif key == glfw.KEY_D:
             set_dim(5 - world.dim)
-        elif key == glfw.KEY_C:
-            st['by_copy'], st['fresh'] = not st['by_copy'], True
         elif glfw.KEY_1 <= key < glfw.KEY_1 + len(NAMES):
             st['shape'], st['rebuild'] = NAMES[key - glfw.KEY_1], True
-        elif key in (glfw.KEY_Q, glfw.KEY_ESCAPE):
-            glfw.set_window_should_close(win, True)
 
     def on_button(win, button, action, mods):
         if button == glfw.MOUSE_BUTTON_LEFT:
@@ -188,54 +227,89 @@ def main():
     glfw.set_scroll_callback(window, on_scroll)
     panel = Panel(window)
 
+    def shape_settings():
+        panel.heading('Shape')
+        for i, name in enumerate(NAMES):
+            if panel.button(f'{name} [{i + 1}]##shape', '', i % 3 > 0):
+                st['shape'], st['rebuild'] = name, True
+        word, entered = panel.text_input('word', st['word'], 'Type, then press Enter')
+        if entered and word.strip():
+            st.update(word=word.strip(), shape='word', rebuild=True)
+        panel.heading('Partners  [N]')
+        world.partners = panel.choice(
+            {'nearest': 'nearest in space', 'similar': 'most similar met so far',
+             'pairs': 'random pairs, one at a time'}, world.partners,
+            {'nearest': 'Whoever is closest right now', 'similar': 'Remember the particles most '
+             'like me; meet the 8 nearest and any strangers',
+             'pairs': 'The simplest version: move two random particles to the right '
+             'distance, repeat. No solver, no neighbours'})
+        if world.partners == 'pairs':
+            world.n_pairs = panel.slider('pairs per step', world.n_pairs, 1, 50000,
+                                         'How many pairs move, one after another', True)
+        else:
+            if world.partners == 'nearest':
+                world.n_nbr = panel.slider('neighbours  [ ]', world.n_nbr, 3, 200, 'How many', True)
+            else:
+                world.keep = panel.slider('similar partners', world.keep, 0, 12,
+                                          'How many to remember. 0 leaves only the strangers')
+            world.strangers = panel.slider('strangers  [S]', world.strangers, 0, 8, 'Random '
+                                           'particles each one meets per step, at any distance')
+        panel.heading('Distance to partners  [L]')
+        world.length = panel.choice(
+            {'preference': 'from preferences', 'two': 'two lengths for everyone',
+             'shared': 'one length for everyone'}, world.length,
+            {'preference': 'As far apart as our preferences differ',
+             'two': 'Near if compatible, far if not',
+             'shared': 'Compatible particles share one spacing, others push apart. '
+                       'No distances in the preferences at all'})
+        panel.heading('World')
+        set_dim(3 if panel.checkbox('solid world (3D)  [D]', world.dim == 3, 'Restarts') else 2)
+
+    def ring_settings():
+        panel.heading('Trained values')
+        name = panel.choice(RINGS, rings.name, {
+            'build_22_21_3': 'The smallest that works. Same values for every random start',
+            'build_22_21_6': 'Rounder rings', 'build_60_45_12': 'Each particle sees 45 others',
+            'hold_200_21_12': 'Starts jumbled, not random: it repairs a ring but cannot build one'})
+        if name != rings.name:
+            set_rings(name)
+        panel.heading('Copies')
+        copies = panel.slider('copies  [ ]', rings.n_copies, 1, MAX_COPIES,
+                              'Identical groups with identical values. Restarts')
+        separate = panel.checkbox('start separate  [M]', rings.separate, 'Off: one mixed crowd, '
+                                  'where identical twins pull together and no ring forms. Restarts')
+        if (copies, separate) != (rings.n_copies, rings.separate):
+            set_rings(copies=copies, separate=separate)
+        panel.heading('Rule  [L]')
+        rings.rule = panel.choice(
+            {'original': 'one leader per preference', 'softmax': 'softmax blend of leaders'}, rings.rule,
+            {'original': 'The rule of sim_minimal', 'softmax': 'As blurred as in training'})
+        rings.strangers = panel.slider('strangers  [S]', rings.strangers, 0, 8, 'Random particles '
+                                       'each one also sees per step. Not part of the training')
+
     def draw_panel(info):
         if panel.begin('Shape builder'):
+            panel.heading('Program  [G]')
+            now = 'rings' if world is rings else 'shapes'
+            if panel.choice({'shapes': 'shape builder: right distances', 'rings': 'trained rings: '
+                             'only pull and push'}, now, {}) != now:
+                switch()
             if panel.button('Pause  [Space]' if st['running'] else 'Run  [Space]'):
                 st['running'] = not st['running']
             st['restart'] |= panel.button('Restart  [R]', 'New random start, same settings', True)
             st['scatter'] |= panel.button('Scatter  [X]', 'Throw a third of the particles '
                                           'around and wipe their memory. Does it heal?', True)
-            panel.heading('Shape')
-            for i, name in enumerate(NAMES):
-                if panel.button(f'{name} [{i + 1}]##shape', '', i % 3 > 0):
-                    st['shape'], st['rebuild'] = name, True
-            word, entered = panel.text_input('word', st['word'], 'Type, then press Enter')
-            if entered and word.strip():
-                st.update(word=word.strip(), shape='word', rebuild=True)
-            panel.heading('Partners  [N]')
-            world.partners = panel.choice(
-                {'nearest': 'nearest in space', 'similar': 'most similar met so far',
-                 'pairs': 'random pairs, one at a time'}, world.partners,
-                {'nearest': 'Whoever is closest right now', 'similar': 'Remember the particles most '
-                 'like me; meet the 8 nearest and any strangers',
-                 'pairs': 'The simplest version: move two random particles to the right '
-                 'distance, repeat. No solver, no neighbours'})
-            if world.partners == 'pairs':
-                world.n_pairs = panel.slider('pairs per step', world.n_pairs, 1, 50000,
-                                             'How many pairs move, one after another', True)
+            if world is rings:
+                ring_settings()
             else:
-                if world.partners == 'nearest':
-                    world.n_nbr = panel.slider('neighbours  [ ]', world.n_nbr, 3, 200, 'How many', True)
-                else:
-                    world.keep = panel.slider('similar partners', world.keep, 0, 12,
-                                              'How many to remember. 0 leaves only the strangers')
-                world.strangers = panel.slider('strangers  [S]', world.strangers, 0, 8, 'Random '
-                                               'particles each one meets per step, at any distance')
-            panel.heading('Distance to partners  [L]')
-            world.length = panel.choice(
-                {'preference': 'from preferences', 'two': 'two lengths for everyone',
-                 'shared': 'one length for everyone'}, world.length,
-                {'preference': 'As far apart as our preferences differ',
-                 'two': 'Near if compatible, far if not',
-                 'shared': 'Compatible particles share one spacing, others push apart. '
-                           'No distances in the preferences at all'})
-            panel.heading('World and view')
-            set_dim(3 if panel.checkbox('solid world (3D)  [D]', world.dim == 3, 'Restarts') else 2)
+                shape_settings()
+            panel.heading('View')
             by_copy = panel.checkbox('colour by copy  [C]', st['by_copy'],
                                      'One colour per copy of the shape found, grey for the rest')
             st['fresh'] |= by_copy != st['by_copy']
             st['by_copy'] = by_copy
-            st['rotate'] = panel.checkbox('auto-rotate 3D', st['rotate'])
+            if world is builder:
+                st['rotate'] = panel.checkbox('auto-rotate 3D', st['rotate'])
             st['every'] = panel.slider('steps per frame', st['every'], 1, 50, 'Up / Down keys')
             panel.heading('Now')
             panel.text(info)
@@ -249,7 +323,7 @@ def main():
 
     load_target()
     st['fresh'] = True                  # measure again on the next frame
-    misfit, sizes, labels = 0.0, [], np.full(n, -1)
+    misfit, sizes, labels = 0.0, [], np.full(len(world.pos), -1)
     frames, fps, sps, counted = 0, 0.0, 0.0, 0
     t_rate = t_last = time.perf_counter()
     t_measure, half, mid = 0.0, None, None
@@ -266,6 +340,10 @@ def main():
                 load_target()
             world.reset()
             st.update(rebuild=False, restart=False, fresh=True)
+            half = None
+        if st['new_view']:                   # other particles, or another number of them
+            load_target()
+            st.update(new_view=False, fresh=True)
             half = None
         if st['scatter']:
             world.scatter()
@@ -306,7 +384,8 @@ def main():
         left = round(COLUMN * retina) if st['panel'] else 0
         half_w = max((fb_w - left) // 2, 1)
         aspect = half_w / max(fb_h, 1)
-        size = 3.2 * retina
+        count = len(world.pos)
+        size = 3.2 * retina * float(np.clip((2000 / count) ** 0.5, 1, 4))
         cam = camera(st['yaw'], st['pitch'], aspect).tobytes()
         front = flat(1.0, aspect).tobytes()
         ctx.screen.use()
@@ -317,7 +396,7 @@ def main():
         points['size'] = size
         ctx.viewport = (left, 0, half_w, fb_h)
         points['mvp'].write(cam if world.dim == 3 else front)
-        vao_space.render(moderngl.POINTS)
+        vao_space.render(moderngl.POINTS, vertices=count)
         ctx.viewport = (left + half_w, 0, half_w, fb_h)
         if world.prefs.shape[1] == 3:
             points['mvp'].write(cam)
@@ -325,15 +404,17 @@ def main():
             vao_axes.render(moderngl.LINES)
         else:
             points['mvp'].write(flat(1.15, aspect).tobytes())
-        vao_pref.render(moderngl.POINTS)
+        vao_pref.render(moderngl.POINTS, vertices=count)
         ctx.viewport = (0, 0, fb_w, fb_h)
 
         found = f'{len(sizes)} (cover {np.mean(labels >= 0):.0%})'
         if world.prefs.shape[1] != world.dim:
             found = 'n/a (shape and world differ in dimension)'
+        if world is rings:
+            found = f'{len(sizes)} of {rings.n_copies}'
         if st['panel']:
             draw_panel(f'step {world.steps}   {sps:.0f} steps/s   {fps:.0f} fps\n'
-                       f'copies found: {found}\n'
+                       f'{"rings" if world is rings else "copies"} found: {found}\n'
                        f'misfit: {misfit:.2f}  (0 = perfect)')
         else:
             panel.skip()
@@ -343,6 +424,10 @@ def main():
         if now - t_rate >= 1.0:
             fps, sps = frames / (now - t_rate), counted / (now - t_rate)
             frames, counted, t_rate = 0, 0, now
+        if world is rings:
+            glfw.set_window_title(window, f'trained rings  {RINGS[rings.name]}  step {rings.steps}  '
+                                  f'rings {len(sizes)} of {rings.n_copies}')
+            continue
         partners = {'nearest': f'nearest {world.n_nbr}+{world.strangers}',
                     'similar': f'similar {world.keep}+{world.strangers}',
                     'pairs': f'pairs {world.n_pairs}'}[world.partners]
