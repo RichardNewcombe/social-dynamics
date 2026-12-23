@@ -5,6 +5,9 @@ Optional variants of the sim_minimal step. Three independent switches:
                        (the original rule; repulsive when the signs differ)
           'bestworst'  in each dim, move toward the best match and away from
                        the worst match (largest / smallest own * other product)
+          'softmax'    a smooth 'highest': in each dim every neighbour leads by
+                       its share exp(value / tau) / sum over the neighbours.
+                       tau -> 0 gives 'highest' back; larger tau blends more
   mutual  False        only the follower moves (original)
           True         the leader is pulled back equally, so net momentum is 0
                        and pulls inside a cluster cancel
@@ -29,7 +32,8 @@ from scipy.sparse.linalg import splu
 from . import fast
 from .sim import K, N_NBR, STEP_SIZE
 
-RULES = ('highest', 'bestworst')
+RULES = ('highest', 'bestworst', 'softmax')
+TAU = 0.3          # default softmax temperature, in units of preference value
 N_REFINE = 2       # passes refreshing the link distances inside one solve
 MIN_DIST = 1e-5    # floor on link distance inside the solve
 
@@ -69,12 +73,50 @@ def _links(q, prefs, start, order, g, n_nbr, bestworst):
     return lead, w
 
 
-def links(pos, prefs, rule='highest'):
-    """Who each particle responds to, and how strongly (+ toward, - away)."""
+@njit(parallel=True, cache=True)
+def _links_softmax(q, prefs, start, order, g, n_nbr, tau):
+    """Every neighbour is a leader: ids (N, n_nbr) and weights (N, n_nbr).
+
+        w_ij = sum_k  prefs[i, k] * share_ijk * prefs[j, k]
+
+    The dims are summed because they all pull along the same line i -> j.
+    """
+    n, k_dims = prefs.shape
+    lead = np.empty((n, n_nbr), np.int64)
+    w = np.zeros((n, n_nbr))
+    for blk in prange((n + fast.BLOCK - 1) // fast.BLOCK):
+        bd = np.empty(n_nbr)
+        bi = np.empty(n_nbr, np.int64)
+        share = np.empty(n_nbr)
+        for i in range(blk * fast.BLOCK, min(n, (blk + 1) * fast.BLOCK)):
+            fast._knn(i, q, start, order, g, bd, bi)
+            for m in range(n_nbr):
+                lead[i, m] = bi[m]
+            for k in range(k_dims):
+                top = np.float64(prefs[bi[0], k])
+                for m in range(1, n_nbr):
+                    top = max(top, np.float64(prefs[bi[m], k]))
+                total = 0.0
+                for m in range(n_nbr):      # relative to the top: no overflow
+                    share[m] = np.exp((np.float64(prefs[bi[m], k]) - top) / tau)
+                    total += share[m]
+                own = np.float64(prefs[i, k])
+                for m in range(n_nbr):
+                    w[i, m] += own * share[m] / total * np.float64(prefs[bi[m], k])
+    return lead, w
+
+
+def links(pos, prefs, rule='highest', tau=TAU):
+    """Who each particle responds to, and how strongly (+ toward, - away).
+    tau is only used by the 'softmax' rule."""
     if rule not in RULES:
         raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
     q = pos % 1.0
     start, order = fast._build_grid(q, fast.G)
+    if rule == 'softmax':
+        if not tau > 0:
+            raise ValueError(f"tau must be positive, got {tau!r}")
+        return _links_softmax(q, prefs, start, order, fast.G, N_NBR, float(tau))
     return _links(q, prefs, start, order, fast.G, N_NBR, rule == 'bestworst')
 
 
@@ -138,16 +180,18 @@ def move_solved(pos, lead, w, mutual, h=STEP_SIZE):
     return dx
 
 
-def step(pos, prefs, rule='highest', mutual=False, solve=False):
+def step(pos, prefs, rule='highest', mutual=False, solve=False, tau=TAU):
     """Advance one step; returns new positions."""
     if rule == 'highest' and not mutual and not solve:
         return fast.step(pos, prefs)
-    lead, w = links(pos, prefs, rule)
+    lead, w = links(pos, prefs, rule, tau)
     move = move_solved if solve else move_direct
     return (pos + move(pos, lead, w, mutual)) % 1.0
 
 
-def describe(rule='highest', mutual=False, solve=False):
-    return ', '.join(('best/worst match' if rule == 'bestworst' else 'highest value',
+def describe(rule='highest', mutual=False, solve=False, tau=TAU):
+    name = {'highest': 'highest value', 'bestworst': 'best/worst match',
+            'softmax': f'softmax tau {tau:.3g}'}[rule]
+    return ', '.join((name,
                       'mutual' if mutual else 'one-sided',
                       'solved' if solve else 'direct'))

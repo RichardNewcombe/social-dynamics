@@ -8,6 +8,7 @@ Check the optional step variants in solve.py.
   3. links match a plain NumPy version of each rule
   4. mutual pulls leave the net momentum at zero
   5. mutual + solve never raises the energy while links are held fixed
+  6. the softmax rule turns into fast.step as tau -> 0
 """
 
 import sys
@@ -33,6 +34,10 @@ def numpy_links(pos, prefs, rule):
         lead = np.take_along_axis(nbrs, prefs[nbrs].argmax(1), 1)
         return lead, (prefs * prefs[lead, np.arange(K)]).astype(np.float64), clear
     p = prefs.astype(np.float64)
+    if rule == 'softmax':
+        lead = np.sort(nbrs, 1)
+        e = np.exp((p[lead] - p[lead].max(1, keepdims=True)) / solve.TAU)
+        return lead, (p[:, None] * e / e.sum(1, keepdims=True) * p[lead]).sum(-1), clear
     prod = p[:, None] * p[nbrs]
     lead = np.concatenate([np.take_along_axis(nbrs, prod.argmax(1), 1),
                            np.take_along_axis(nbrs, prod.argmin(1), 1)], 1)
@@ -61,6 +66,16 @@ def main(steps=300):
     err = np.abs(d - np.round(d)).max()
     check('direct maths agrees with fast.step', err < 1e-14, f'(max diff {err:.1e})')
 
+    # Leave out particles whose top two neighbours in some dim are too close
+    # to call at this tau
+    tau = 1e-5
+    nbrs = np.sort(prefs[solve.links(a, prefs, 'softmax')[0]], 1)
+    sharp = ((nbrs[:, -1] - nbrs[:, -2]) > 40 * tau).all(1)
+    d = solve.step(a, prefs, 'softmax', tau=tau) - fast.step(a, prefs)
+    err = np.abs(d - np.round(d))[sharp].max()
+    check(f'softmax at tau {tau:g} agrees with fast.step', err < 1e-9 and sharp.mean() > 0.9,
+          f'(max diff {err:.1e}, {(~sharp).sum()} of {len(sharp)} skipped: near ties)')
+
     for rule in solve.RULES:
         for mutual in (False, True):
             for solved in (False, True):
@@ -71,8 +86,15 @@ def main(steps=300):
                     lead, w = solve.links(p, prefs, rule)
                     if t % 50 == 0:
                         l2, w2, ok_i = numpy_links(p, prefs, rule)
-                        links_ok &= (np.array_equal(lead[ok_i], l2[ok_i])
-                                     and np.array_equal(w[ok_i], w2[ok_i]))
+                        if rule == 'softmax':     # neighbour order is arbitrary
+                            by_id = np.argsort(lead, 1)
+                            same = (np.array_equal(np.take_along_axis(lead, by_id, 1)[ok_i], l2[ok_i])
+                                    and np.allclose(np.take_along_axis(w, by_id, 1)[ok_i],
+                                                    w2[ok_i], rtol=0, atol=1e-12))
+                            links_ok &= same
+                        else:
+                            links_ok &= (np.array_equal(lead[ok_i], l2[ok_i])
+                                         and np.array_equal(w[ok_i], w2[ok_i]))
                         tied, tested = tied + (~ok_i).sum(), tested + len(ok_i)
                     dx = move(p, lead, w, mutual)
                     new = (p + dx) % 1.0

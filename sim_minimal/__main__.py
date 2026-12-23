@@ -14,7 +14,9 @@ does; drag its title to move it). The same options as keys:
   C           left panel colours: preferences <-> movement measure
   M           movement measure: spread / confinement / speed
   [ / ]       movement window W (halve / double, in steps)
-  L           rule: highest value leads <-> best match / worst match
+  L           rule: highest value leads -> best / worst match -> softmax
+  , / .       softmax temperature tau (halve / double); small = one clear
+              leader, large = a blend of all 21 neighbours
   B           pulls: one-sided <-> mutual (both ends of a link move)
   V           step: direct <-> solved (anticipates the leaders' own moves)
               L, B and V take effect at once and can be combined (see solve.py)
@@ -35,6 +37,7 @@ from .window import glfw
 TRAIL_DECAY = 0.98
 POINT_SIZE = 3.0
 PREF_POINT_SIZE = 6.0
+TAU_RANGE = 0.005, 2.0
 
 POINT_VERT = '''
 #version 410 core
@@ -310,7 +313,8 @@ def main():
 
     state = dict(running=True, render_every=1, reset=False, pref_view=True,
                  color_move=False, mode=0, rotate=True,
-                 rule='highest', mutual=False, solve=False, panel=True,
+                 rule='highest', mutual=False, solve=False, tau=solve.TAU,
+                 panel=True,
                  yaw=np.radians(35), pitch=np.radians(20), drag=None)
 
     def on_key(win, key, scancode, action, mods):
@@ -339,7 +343,12 @@ def main():
         elif key == glfw.KEY_RIGHT_BRACKET:
             stats.window = min(20000, stats.window * 2)
         elif key == glfw.KEY_L:
-            state['rule'] = 'highest' if state['rule'] == 'bestworst' else 'bestworst'
+            rules = solve.RULES
+            state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
+        elif key == glfw.KEY_COMMA:
+            state['tau'] = max(TAU_RANGE[0], state['tau'] / 2)
+        elif key == glfw.KEY_PERIOD:
+            state['tau'] = min(TAU_RANGE[1], state['tau'] * 2)
         elif key == glfw.KEY_B:
             state['mutual'] = not state['mutual']
         elif key == glfw.KEY_V:
@@ -390,12 +399,19 @@ def main():
 
             panel.heading('Rule  [L]')
             state['rule'] = panel.choice(
-                {'highest': 'Highest value leads', 'bestworst': 'Best and worst match'},
+                {'highest': 'Highest value leads', 'bestworst': 'Best and worst match',
+                 'softmax': 'Softmax (smooth highest value)'},
                 state['rule'],
                 {'highest': 'The original: in each preference, respond to the neighbour\n'
                             'with the highest value (toward it if signs match, else away)',
                  'bestworst': 'In each preference, move toward the best match and\n'
-                              'away from the worst match'})
+                              'away from the worst match',
+                 'softmax': 'In each preference every neighbour leads a little, the\n'
+                            'highest values most. Tau sets how sharp that is'})
+            state['tau'] = panel.slider_float(
+                'Tau  [ , / . ]', state['tau'], *TAU_RANGE,
+                'Softmax rule only. Small: close to one leader, the original rule.\n'
+                'Large: a blend of all 21 neighbours', log=True)
             state['mutual'] = panel.checkbox(
                 'Mutual pulls  [B]', state['mutual'],
                 'Both ends of a link move. Off: only the follower moves')
@@ -452,7 +468,7 @@ def main():
         # Every step updates the movement stats and the trail image (decay
         # into trail2, splat on top, swap); only presenting to the screen is
         # skipped for render_every > 1, so it all looks the same at any speed.
-        variant = {k: state[k] for k in ('rule', 'mutual', 'solve')}
+        variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau')}
         if state['running']:
             for _ in range(state['render_every']):
                 new_pos = solve.step(pos, prefs, **variant)
