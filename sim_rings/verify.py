@@ -1,9 +1,11 @@
 """
 Check the rule, its gradient, and the solved preference values.
 
-    python -m sim_rings.verify          about a minute
+    python -m sim_rings.verify          a couple of minutes
 
 Solved values (solved/*.npz; found by gradient descent, see train.py):
+  build_22_21_3    22 particles,  21 neighbours, 3 prefs: ring from random starts,
+                   also under the original 'highest value leads' rule
   build_22_21_6    22 particles,  21 neighbours, 6 prefs: ring from random starts
   build_60_45_12   60 particles,  45 neighbours, 12 prefs: ring from random starts
   hold_200_21_12   200 particles, 21 neighbours, 12 prefs: repairs a jumbled
@@ -17,7 +19,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
-from sim_minimal import sim, solve
+from sim_minimal import fast, sim, solve
 from . import target as T
 from .rule import run, run_recorded, gradient
 from .train import score
@@ -28,6 +30,16 @@ SOLVED = Path(__file__).parent / 'solved'
 def load(name):
     d = np.load(SOLVED / f'{name}.npz')
     return d['prefs'], d['target'], float(d['spacing']), int(d['n_nbr']), float(d['tau'])
+
+
+def run_original(x, prefs, steps, h, n_nbr):
+    """sim_minimal's own step (one leader per preference, wrap-around world)."""
+    prefs = prefs.astype(np.float32)
+    for _ in range(steps):
+        q = x % 1.0
+        start, order = fast._build_grid(q, 1)
+        x = fast._step(x, q, prefs, start, order, 1, n_nbr, prefs.shape[1], h)
+    return x
 
 
 def main():
@@ -60,7 +72,19 @@ def main():
         check(f'gradient through a 12-step run, {name} loss', abs(g - slope) < 1e-5 * abs(slope),
               f'({g:.8f} vs measured {slope:.8f})')
 
-    for name, nudged, need, starts in (('build_22_21_6', False, 0.95, 40),
+    prefs, target, spacing, n_nbr, _ = load('build_22_21_3')
+    shrink = 0.2                      # leaves room to grow before wrapping round
+    m = []
+    for s in range(5000, 5040):
+        x = 0.5 + shrink * (T.scattered(np.random.default_rng(s), len(target)) - 0.5)
+        y = run_original(x, prefs, 5000, 0.05 * shrink * spacing, n_nbr)
+        m.append(T.match(y, target))
+    good = (np.array(m) > 0.95).mean()
+    check('build_22_21_3, original rule: random starts end as the ring', good >= 0.95,
+          f'({good:.0%} of 40, median match {np.median(m):.3f})')
+
+    for name, nudged, need, starts in (('build_22_21_3', False, 0.95, 40),
+                                       ('build_22_21_6', False, 0.95, 40),
                                        ('build_60_45_12', False, 0.8, 20),
                                        ('hold_200_21_12', True, 1.0, 3)):
         prefs, target, spacing, n_nbr, tau = load(name)

@@ -2,6 +2,7 @@
 Find preference values that make the softmax rule form a ring.
 
     python -m sim_rings.train --n 22 --nbrs 21 --prefs 6 --seconds 90
+    python -m sim_rings.train --n 22 --nbrs 21 --prefs 3 --tau 0.04 --seconds 250
     python -m sim_rings.train --n 60 --nbrs 45 --prefs 12 --seconds 400
 
 Two stages, both changing nothing but the preferences:
@@ -9,6 +10,11 @@ Two stages, both changing nothing but the preferences:
      step point toward its place in the ring
   2. whole runs: follow the system from scrambled starts and use the gradient
      through the run, so that the steps add up to a ring and it stays one
+
+tau is how blurred the choice of leader is (0 = the original rule). Three
+preferences need a sharp choice: 0.02-0.04 worked, 0.3 did not.
+Results depend on the seed (three 250-second runs: 98%, 68% and 42% of starts),
+so try a few.
 
 --start nudged trains only the repair of a jumbled ring (stage 2 only).
 """
@@ -128,6 +134,7 @@ def main():
     a.add_argument('--nbrs', type=int, default=21, help='neighbours each particle sees')
     a.add_argument('--prefs', type=int, default=6, help='preferences per particle')
     a.add_argument('--start', choices=('random', 'nudged'), default='random')
+    a.add_argument('--tau', type=float, default=TAU, help='softmax temperature')
     a.add_argument('--seconds', type=float, default=90)
     a.add_argument('--seed', type=int, default=0)
     a.add_argument('--out', help='save the values here (.npz)')
@@ -138,17 +145,18 @@ def main():
     nudged = a.start == 'nudged'
     prefs = np.random.default_rng(a.seed).uniform(-0.8, 0.8, (a.n, a.prefs))
     if not nudged:
-        prefs = flow_match(prefs, target, spacing, a.nbrs, a.seconds * 0.25, seed=a.seed)
+        prefs = flow_match(prefs, target, spacing, a.nbrs, a.seconds * 0.25, a.tau, a.seed)
     kept = whole_runs(prefs, target, spacing, a.nbrs, a.seconds * (1 if nudged else 0.75),
-                      seed=a.seed, nudged=nudged)
+                      a.tau, a.seed, nudged)
     # choose on some starts, report on others
-    best = max(kept, key=lambda p: score(p, target, spacing, a.nbrs, range(700, 712), nudged=nudged)[:, 0].mean())
-    s = score(best, target, spacing, a.nbrs, range(3000, 3040), nudged=nudged)
+    best = max(kept, key=lambda p: score(p, target, spacing, a.nbrs, range(700, 712),
+                                           a.tau, nudged)[:, 0].mean())
+    s = score(best, target, spacing, a.nbrs, range(3000, 3040), a.tau, nudged)
     print(f'{a.n} particles, {a.nbrs} neighbours, {a.prefs} preferences: '
           f'{(s[:, 0] > 0.95).mean():.0%} of 40 new {a.start} starts end as the ring '
           f'(median match {np.median(s[:, 0]):.3f}, size x{np.median(s[:, 1]):.2f})')
     if a.out:
-        np.savez_compressed(a.out, prefs=best, target=target, spacing=spacing, n_nbr=a.nbrs, tau=TAU)
+        np.savez_compressed(a.out, prefs=best, target=target, spacing=spacing, n_nbr=a.nbrs, tau=a.tau)
 
 
 if __name__ == '__main__':
