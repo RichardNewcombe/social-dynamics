@@ -5,7 +5,9 @@ coloured by how much it moves (see movestats.py).
 
     python -m sim_minimal
 
-Keys:
+Every option is in the clickable panel at the top left (hover for what it
+does; drag its title to move it). The same options as keys:
+  H           hide / show the panel
   Space pause, R reset, Q/Esc quit
   Up/Down     render every N steps (+1 / -1, hold to repeat)
   P           right panel: trails <-> 3D preference space
@@ -22,12 +24,13 @@ Window title shows the rule, step count, speed and the colour scale.
 """
 
 import time
-import glfw
 import moderngl
 import numpy as np
 
 from . import sim, solve
 from .movestats import MoveStats, MODES, colors_for
+from .panel import Panel, COLUMN
+from .window import glfw
 
 TRAIL_DECAY = 0.98
 POINT_SIZE = 3.0
@@ -244,7 +247,7 @@ def main():
         raise RuntimeError("Failed to initialize GLFW")
     if glfw.get_monitors():
         screen = glfw.get_video_mode(glfw.get_primary_monitor()).size
-        h = min(screen.height - 130, (screen.width - 20) // 2)
+        h = min(screen.height - 130, (screen.width - 20 - COLUMN) // 2)
     else:
         h = 700   # no monitor reported (e.g. display asleep)
     glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 4)
@@ -252,10 +255,13 @@ def main():
     glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
     glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, glfw.TRUE)
     glfw.window_hint(glfw.DEPTH_BITS, 24)
-    window = glfw.create_window(2 * h, h, "sim_minimal", None, None)
+    window = glfw.create_window(COLUMN + 2 * h, h, "sim_minimal", None, None)
     glfw.make_context_current(window)
     glfw.swap_interval(0)
     fb_w, fb_h = glfw.get_framebuffer_size(window)
+    # panel column, then two square views, all in framebuffer pixels
+    panel_w = round(COLUMN * fb_w / glfw.get_window_size(window)[0])
+    view_w = (fb_w - panel_w) // 2
     ctx = moderngl.create_context(require=410)
 
     # Particle buffers (colour = first 3 prefs mapped to RGB; prefs never change)
@@ -293,7 +299,7 @@ def main():
 
     # Ping-pong half-float trail textures
     def make_trail():
-        tex = ctx.texture((fb_w // 2, fb_h), 3, dtype='f2')
+        tex = ctx.texture((view_w, fb_h), 3, dtype='f2')
         tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
         return tex, ctx.framebuffer(color_attachments=[tex])
     trail, trail2 = make_trail(), make_trail()
@@ -304,10 +310,12 @@ def main():
 
     state = dict(running=True, render_every=1, reset=False, pref_view=True,
                  color_move=False, mode=0, rotate=True,
-                 rule='highest', mutual=False, solve=False,
+                 rule='highest', mutual=False, solve=False, panel=True,
                  yaw=np.radians(35), pitch=np.radians(20), drag=None)
 
     def on_key(win, key, scancode, action, mods):
+        if panel.wants_keyboard():
+            return                 # typing a number into a slider
         if action == glfw.REPEAT and key in (glfw.KEY_UP, glfw.KEY_DOWN):
             action = glfw.PRESS  # holding Up/Down keeps stepping
         if action != glfw.PRESS:
@@ -336,6 +344,8 @@ def main():
             state['mutual'] = not state['mutual']
         elif key == glfw.KEY_V:
             state['solve'] = not state['solve']
+        elif key == glfw.KEY_H:
+            state['panel'] = not state['panel']
         elif key == glfw.KEY_O:
             state['rotate'] = not state['rotate']
         elif key in (glfw.KEY_Q, glfw.KEY_ESCAPE):
@@ -347,7 +357,8 @@ def main():
         if button != glfw.MOUSE_BUTTON_LEFT:
             return
         x, y = glfw.get_cursor_pos(win)
-        if action == glfw.PRESS and x > glfw.get_window_size(win)[0] / 2:
+        if (action == glfw.PRESS and not panel.wants_mouse()
+                and x > (glfw.get_window_size(win)[0] + COLUMN) / 2):
             state['drag'] = (x, y)
         elif action == glfw.RELEASE:
             state['drag'] = None
@@ -360,6 +371,66 @@ def main():
             state['pitch'] = float(np.clip(state['pitch'] + (y - y0) * 0.01, -1.5, 1.5))
             state['drag'] = (x, y)
     glfw.set_cursor_pos_callback(window, on_cursor)
+    panel = Panel(window)          # after the callbacks: it passes events on
+
+    def draw_panel(status):
+        if not state['panel']:
+            panel.skip()
+            return
+        if panel.begin('Options  [H] hides'):
+            if panel.button('Pause  [Space]' if state['running'] else 'Run  [Space]'):
+                state['running'] = not state['running']
+            if panel.button('Reset  [R]', 'Back to the random start; keeps your options',
+                            same_line=True):
+                state['reset'] = True
+            state['render_every'] = panel.slider(
+                'Steps per frame [Up/Dn]', state['render_every'], 1, 200,
+                'Steps between drawn frames: higher runs faster.\n'
+                'With the solved step on, about 10 or less stays smooth.', log=True)
+
+            panel.heading('Rule  [L]')
+            state['rule'] = panel.choice(
+                {'highest': 'Highest value leads', 'bestworst': 'Best and worst match'},
+                state['rule'],
+                {'highest': 'The original: in each preference, respond to the neighbour\n'
+                            'with the highest value (toward it if signs match, else away)',
+                 'bestworst': 'In each preference, move toward the best match and\n'
+                              'away from the worst match'})
+            state['mutual'] = panel.checkbox(
+                'Mutual pulls  [B]', state['mutual'],
+                'Both ends of a link move. Off: only the follower moves')
+            state['solve'] = panel.checkbox(
+                'Solved step  [V]', state['solve'],
+                "Move to where the leaders will be, not where they are:\n"
+                'one linear solve per step. Slower')
+
+            panel.heading('Right view  [P]')
+            state['pref_view'] = panel.choice(
+                {True: '3D preference space', False: 'Trails'}, state['pref_view'],
+                {True: 'Each particle at its preference vector, coloured by movement.\n'
+                       'Drag to rotate', False: 'Where particles have been, fading'})
+            state['rotate'] = panel.checkbox('Auto-rotate  [O]', state['rotate'])
+            panel.heading('Left view colours  [C]')
+            state['color_move'] = panel.choice(
+                {False: 'Preferences', True: 'Movement'}, state['color_move'],
+                {False: 'Red, green, blue = the three preferences',
+                 True: 'Purple = low, yellow = high, by the measure below'})
+
+            panel.heading('Movement measure  [M]')
+            state['mode'] = panel.choice(
+                dict(enumerate(MODES)), state['mode'],
+                dict(enumerate(('How far it ranges around its average position',
+                                'Range compared with moving straight: 0 = jitters in place',
+                                'Average step length'))))
+            stats.window = panel.slider(
+                'Window W  [ [ / ] ]', stats.window, 10, 20000,
+                'Steps the measure looks back over', log=True)
+
+            panel.heading('Status')
+            panel.text(status)
+        panel.end()
+        # ImGui restores the GL state it changes; make sure of ours anyway
+        ctx.enable_only(moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
 
     step_count = 0
     frames, fps, sps = 0, 0.0, 0.0
@@ -412,13 +483,13 @@ def main():
         ctx.screen.use()
         ctx.viewport = (0, 0, fb_w, fb_h)
         ctx.clear(0, 0, 0)
-        ctx.viewport = (0, 0, fb_w // 2, fb_h)
+        ctx.viewport = (panel_w, 0, view_w, fb_h)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         (vao_dots_move if state['color_move'] else vao_dots).render(moderngl.POINTS)
-        ctx.viewport = (fb_w // 2, 0, fb_w // 2, fb_h)
+        ctx.viewport = (panel_w + view_w, 0, view_w, fb_h)
         ctx.blend_func = moderngl.ONE, moderngl.ZERO
         if state['pref_view']:
-            mvp = camera(state['yaw'], state['pitch'], (fb_w // 2) / fb_h).tobytes()
+            mvp = camera(state['yaw'], state['pitch'], view_w / fb_h).tobytes()
             prog_3d['mvp'].write(mvp)
             prog_line['mvp'].write(mvp)
             ctx.enable(moderngl.DEPTH_TEST)
@@ -426,7 +497,7 @@ def main():
             vao_pref.render(moderngl.POINTS)
             ctx.disable(moderngl.DEPTH_TEST)
             vbo_label.write(label_quads(labels, np.frombuffer(mvp, 'f4').reshape(4, 4),
-                                        cell_w, cell_h, fb_w // 2, fb_h).tobytes())
+                                        cell_w, cell_h, view_w, fb_h).tobytes())
             label_tex.use(1)
             ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
             vao_label.render(moderngl.TRIANGLES)
@@ -434,6 +505,11 @@ def main():
             trail[0].use(0)
             quad['mode'] = 1
             vao_quad.render(moderngl.TRIANGLE_STRIP)
+        ctx.viewport = (0, 0, fb_w, fb_h)
+        info = f'Step {step_count}   {sps:.0f} steps/s   {fps:.0f} FPS'
+        if state['pref_view'] or state['color_move']:
+            info += f'\n{mode}: purple {lo:.3g} .. yellow {hi:.3g}'
+        draw_panel(info)
         glfw.swap_buffers(window)
 
         frames += 1
@@ -450,6 +526,7 @@ def main():
                       f"purple {lo:.3g} .. yellow {hi:.3g}")
         glfw.set_window_title(window, title)
 
+    panel.close()
     glfw.terminate()
 
 
