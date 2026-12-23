@@ -59,9 +59,9 @@ def main():
             for _ in range(20):
                 w.step()
             links = np.c_[w.nearest(12), w.rng.integers(0, 400, (400, 1))]
-            dx, done = core._solve(w.pos, w.prefs, links, core.LENGTHS.index(mode))
+            dx, done = core._solve(w.pos, w.prefs, links, core.LENGTHS.index(mode), w.last_move)
             err = np.abs(dx - reference(w.pos, w.prefs, links, mode)).max() / np.abs(dx).max()
-            check(f'solver, lengths {mode}, {dim}D', done and err < 1e-3, f'(relative error {err:.0e})')
+            check(f'solver, lengths {mode}, {dim}D', done >= 0 and err < 1e-3, f'(relative error {err:.0e})')
 
     d = np.linalg.norm(w.pos[:, None] - w.pos[None], axis=2)
     np.fill_diagonal(d, np.inf)

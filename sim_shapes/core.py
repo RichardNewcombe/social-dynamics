@@ -23,7 +23,7 @@ What does a link want?
 """
 
 import numpy as np
-from numba import njit, prange
+from numba import njit
 from scipy.spatial import cKDTree
 
 PARTNERS = ('nearest', 'similar')
@@ -62,39 +62,65 @@ def _more_similar(best, seen, prefs):
     return out
 
 
-@njit(parallel=True, cache=True)
-def _cg(ptr, col, val, diag, rhs):
-    """Conjugate gradients, preconditioned by the diagonal."""
+@njit(cache=True, fastmath=True)
+def _cg(ptr, col, val, diag, rhs, dx):
+    """Conjugate gradients from the guess dx, preconditioned by the diagonal.
+    One thread on purpose: the arrays are small, and handing them out to many
+    cores takes longer than the work. Returns (dx, iterations or -1)."""
     n, dim = rhs.shape
-    dg = diag.reshape(-1, 1)
-    dx = np.zeros((n, dim))
-    ap = np.empty((n, dim))
-    r = rhs.copy()
-    z = r / dg
-    p = z.copy()
-    rz = (r * z).sum()
-    stop = CG_TOL ** 2 * max((rhs ** 2).sum(), 1e-300)
-    for _ in range(CG_MAX):
-        if (r ** 2).sum() <= stop:
-            return dx, True
-        for i in prange(n):
-            for k in range(dim):
-                t = diag[i] * p[i, k]
+    r, p, ap = np.empty((n, dim)), np.empty((n, dim)), np.empty((n, dim))
+    size = 0.0
+    for k in range(dim):
+        for i in range(n):
+            size += rhs[i, k] ** 2
+    stop = CG_TOL ** 2 * max(size, 1e-300)
+    rz = left = 0.0
+    for i in range(n):
+        for k in range(dim):
+            t = diag[i] * dx[i, k]
+            for e in range(ptr[i], ptr[i + 1]):
+                t -= val[e] * dx[col[e], k]
+            r[i, k] = rhs[i, k] - t
+            p[i, k] = r[i, k] / diag[i]
+            rz += r[i, k] * p[i, k]
+            left += r[i, k] ** 2
+    for it in range(CG_MAX):
+        if left <= stop:
+            return dx, it
+        pap = 0.0
+        if dim == 2:                        # the common case, one pass per row
+            for i in range(n):
+                a, b = diag[i] * p[i, 0], diag[i] * p[i, 1]
                 for e in range(ptr[i], ptr[i + 1]):
-                    t -= val[e] * p[col[e], k]
-                ap[i, k] = t
-        alpha = rz / (p * ap).sum()
-        dx += alpha * p
-        r -= alpha * ap
-        z = r / dg
-        new = (r * z).sum()
-        p = z + (new / rz) * p
+                    a -= val[e] * p[col[e], 0]
+                    b -= val[e] * p[col[e], 1]
+                ap[i, 0], ap[i, 1] = a, b
+                pap += a * p[i, 0] + b * p[i, 1]
+        else:
+            for i in range(n):
+                for k in range(dim):
+                    t = diag[i] * p[i, k]
+                    for e in range(ptr[i], ptr[i + 1]):
+                        t -= val[e] * p[col[e], k]
+                    ap[i, k] = t
+                    pap += t * p[i, k]
+        alpha = rz / pap
+        new = left = 0.0
+        for i in range(n):
+            for k in range(dim):
+                dx[i, k] += alpha * p[i, k]
+                r[i, k] -= alpha * ap[i, k]
+                left += r[i, k] ** 2
+                new += r[i, k] ** 2 / diag[i]
+        for i in range(n):
+            for k in range(dim):
+                p[i, k] = r[i, k] / diag[i] + new / rz * p[i, k]
         rz = new
-    return dx, False
+    return dx, -1
 
 
 @njit(cache=True)
-def _solve(pos, prefs, links, mode):
+def _solve(pos, prefs, links, mode, guess):
     """Displacement dx from (I + STIFF * L) dx = forces, where L is the
     (symmetric, positive) matrix of the links' weights."""
     n, dim = pos.shape
@@ -147,7 +173,22 @@ def _solve(pos, prefs, links, mode):
                 col[fill[j]], val[fill[j]] = i, w[i, a]
                 fill[i] += 1
                 fill[j] += 1
-    return _cg(ptr, col, val, diag, rhs)
+    # i and j often pick each other: merge the two entries into one
+    at = np.full(n, -1)
+    out = 0
+    first = ptr[0]
+    for i in range(n):
+        begin = out
+        for e in range(first, ptr[i + 1]):
+            j = col[e]
+            if at[j] >= begin:
+                val[at[j]] += val[e]
+            else:
+                at[j], col[out], val[out] = out, j, val[e]
+                out += 1
+        first = ptr[i + 1]
+        ptr[i + 1] = out
+    return _cg(ptr, col[:out], val[:out], diag, rhs, guess.copy())
 
 
 class World:
@@ -166,6 +207,7 @@ class World:
         self.pos = self.rng.uniform(-START, START, (n, self.dim))
         self.best = self.rng.integers(0, n, (n, N_KEEP))
         self.steps = 0
+        self.last_move = np.zeros_like(self.pos)
 
     def nearest(self, k):
         """(N, k) nearest others. Self is removed by index, not position."""
@@ -182,10 +224,12 @@ class World:
             links = np.c_[self.best, far]
         else:
             links = np.c_[self.nearest(self.n_nbr), far]
-        dx, ok = _solve(self.pos, self.prefs, links, LENGTHS.index(self.length))
-        if not ok or not np.isfinite(dx).all():
+        # the last move is a good first guess for this one
+        dx, self.iterations = _solve(self.pos, self.prefs, links,
+                                     LENGTHS.index(self.length), self.last_move)
+        if self.iterations < 0 or not np.isfinite(dx).all():
             raise RuntimeError('the linear solve did not converge')
-        self.pos = self.pos + dx
+        self.pos, self.last_move = self.pos + dx, dx
         self.steps += 1
 
     def scatter(self, share=1 / 3):
