@@ -16,6 +16,7 @@ venv/
 sim_output.png
 default.profraw
 sim_2d_exp/discoveries/
+sim_rings/sweeps/
 
 # Legacy files (preserved in archive-all branch)
 sim_gpu*.py

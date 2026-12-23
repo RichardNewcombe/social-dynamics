@@ -128,6 +128,20 @@ def score(prefs, target, spacing, n_nbr, seeds, tau=TAU, nudged=False, steps=500
     return np.array(out)
 
 
+def solve(n, n_nbr, k_dims, tau, seconds, seed, nudged=False):
+    """Train one table of preferences. Returns (prefs, target, spacing)."""
+    target, spacing = T.ring(n)
+    prefs = np.random.default_rng(seed).uniform(-0.8, 0.8, (n, k_dims))
+    if not nudged:
+        prefs = flow_match(prefs, target, spacing, n_nbr, seconds * 0.25, tau, seed)
+    kept = whole_runs(prefs, target, spacing, n_nbr, seconds * (1 if nudged else 0.75),
+                      tau, seed, nudged)
+    # choose on some starts; report on others
+    best = max(kept, key=lambda p: score(p, target, spacing, n_nbr, range(700, 712),
+                                         tau, nudged)[:, 0].mean())
+    return best, target, spacing
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('--n', type=int, default=22, help='particles')
@@ -141,16 +155,8 @@ def main():
     a = a.parse_args()
     if not 1 <= a.nbrs < a.n:
         raise SystemExit('--nbrs must be at least 1 and smaller than --n')
-    target, spacing = T.ring(a.n)
     nudged = a.start == 'nudged'
-    prefs = np.random.default_rng(a.seed).uniform(-0.8, 0.8, (a.n, a.prefs))
-    if not nudged:
-        prefs = flow_match(prefs, target, spacing, a.nbrs, a.seconds * 0.25, a.tau, a.seed)
-    kept = whole_runs(prefs, target, spacing, a.nbrs, a.seconds * (1 if nudged else 0.75),
-                      a.tau, a.seed, nudged)
-    # choose on some starts, report on others
-    best = max(kept, key=lambda p: score(p, target, spacing, a.nbrs, range(700, 712),
-                                           a.tau, nudged)[:, 0].mean())
+    best, target, spacing = solve(a.n, a.nbrs, a.prefs, a.tau, a.seconds, a.seed, nudged)
     s = score(best, target, spacing, a.nbrs, range(3000, 3040), a.tau, nudged)
     print(f'{a.n} particles, {a.nbrs} neighbours, {a.prefs} preferences: '
           f'{(s[:, 0] > 0.95).mean():.0%} of 40 new {a.start} starts end as the ring '
