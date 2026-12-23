@@ -7,6 +7,9 @@ Solved values (solved/*.npz; found by gradient descent, see train.py):
   build_22_21_3    22 particles,  21 neighbours, 3 prefs: ring from random starts,
                    also under the original 'highest value leads' rule
   build_22_21_6    22 particles,  21 neighbours, 6 prefs: ring from random starts
+  build_30_21_6    30 particles,  21 neighbours, 6 prefs: ring from random starts that
+                   holds its size, under the original rule (values: 2 decimals)
+  build_30_21_12   the same with 12 prefs
   build_60_45_12   60 particles,  45 neighbours, 12 prefs: ring from random starts
   hold_200_21_12   200 particles, 21 neighbours, 12 prefs: repairs a jumbled
                    ring and holds its shape and size; does not build one.
@@ -108,6 +111,20 @@ def main():
     w.step()
     err = np.abs(w.pos - run_original(x, w.values, 1, STEP * w.spacing, w.n_nbr)).max()
     check('viewer: an original step equals sim_minimal', err < 1e-8, f'(max diff {err:.0e})')
+    for name in ('build_30_21_6', 'build_30_21_12'):
+        good, change = 0, []
+        for s in range(20):
+            w = RingWorld(name, seed=s)
+            for _ in range(8000):
+                w.step()
+            good, before = good + (w.matches()[0] > 0.95), T.size(w.pos)
+            for _ in range(4000 if s < 5 else 0):
+                w.step()
+            if s < 5:
+                change.append(T.size(w.pos) / before)
+        check(f'{name}, original rule: ring from random starts', good >= 18, f'({good} of 20)')
+        check('  and it keeps its size', abs(np.median(change) - 1) < 0.1,
+              f'(x{np.median(change):.2f} over 4,000 more steps)')
     few = []
     for s in range(10):
         w = RingWorld(seed=s)

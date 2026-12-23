@@ -25,7 +25,7 @@ Everything is in the clickable panel. Shortcuts:
   D     world: flat (2D) <-> solid (3D)
   C     colour by preference <-> by copy of the shape
   Up/Down  steps per drawn frame
-With the rings: 1-4 set of values, [ ] fewer / more copies, S strangers,
+With the rings: 1-6 set of values, [ ] fewer / more copies, S strangers,
   M copies start separate <-> mixed, L one leader <-> softmax
 Drag to rotate a 3D view, scroll to zoom the left view.
 """
@@ -271,7 +271,9 @@ def main():
         panel.heading('Trained values')
         name = panel.choice(RINGS, rings.name, {
             'build_22_21_3': 'The smallest that works. Same values for every random start',
-            'build_22_21_6': 'Rounder rings', 'build_60_45_12': 'Each particle sees 45 others',
+            'build_22_21_6': 'Rounder rings',
+            'build_30_21_6': 'Nobody sees everyone, yet it forms a ring that holds its size',
+            'build_30_21_12': 'The same with more preferences', 'build_60_45_12': 'Each particle sees 45 others',
             'hold_200_21_12': 'Starts jumbled, not random: it repairs a ring but cannot build one'})
         if name != rings.name:
             set_rings(name)

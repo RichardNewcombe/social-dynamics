@@ -20,9 +20,12 @@ from .verify import load
 RINGS = {                      # name: (solved values, what the viewer calls it)
     'build_22_21_3': '22 particles, 3 preferences',
     'build_22_21_6': '22 particles, 6 preferences',
+    'build_30_21_6': '30 particles, 6, each sees 21',
+    'build_30_21_12': '30 particles, 12, each sees 21',
     'build_60_45_12': '60 particles, 12 preferences',
     'hold_200_21_12': '200 particles, 12 (only holds)',
 }
+SHARP = ('build_22_21_3', 'build_30_21_6', 'build_30_21_12')   # work under the original rule
 RULES = ('original', 'softmax')
 MAX_COPIES = 10
 APART = 2.4                    # distance between separate groups; a ring is 0.6 wide
@@ -66,7 +69,7 @@ class RingWorld(World):
         self.name = name
         self.one, self.ring, self.spacing, self.trained, self.tau = load(name)
         self.n_nbr = self.trained            # how many neighbours each particle sees
-        self.rule = 'original' if name == 'build_22_21_3' else 'softmax'
+        self.rule = 'original' if name in SHARP else 'softmax'
         self.reset(seed=seed)
 
     def reset(self, dim=None, seed=None):
