@@ -7,7 +7,8 @@ Check the shape builder.   python -m sim_shapes.verify    (about a minute)
   4. similar partners + strangers build one whole smiley, and it heals
   5. random pairs, one at a time, build and heal every shape without a solve
   6. the number of remembered partners can be anything, and change while running
-  7. 21 nearest neighbours alone build many partial copies instead
+  7. 21 nearest neighbours alone build many partial copies instead, but most of
+     the crowd as neighbours build one whole shape
 """
 
 import sys
@@ -144,6 +145,16 @@ def main():
     size = w.copies()[1]
     check('21 nearest alone: many partial copies', len(size) >= 5 and w.misfit() > 0.4,
           f'({len(size)} copies of {size.min()}-{size.max()} particles, misfit {w.misfit():.2f})')
+    w = World(shapes.make('smiley', 600, rng), n_nbr=450)
+    for _ in range(100):
+        w.step()
+    check('450 nearest of 600: one whole smiley', w.misfit() < 0.05 and len(w.copies()[1]) == 1,
+          f'(misfit {w.misfit():.3f})')
+    w = World(small, n_nbr=1)
+    w.step()
+    w.n_nbr = 399
+    w.step()
+    check('neighbour count can go from 1 to everyone', np.isfinite(w.pos).all())
     return 0 if ok else 1
 
 

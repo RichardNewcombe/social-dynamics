@@ -10,6 +10,7 @@ The table of preference values is fixed. Every reset changes only positions.
 """
 
 import numpy as np
+from numba import njit
 
 from sim_shapes.core import World
 from . import target as T
@@ -28,6 +29,31 @@ APART = 2.4                    # distance between separate groups; a ring is 0.6
 STEP = 0.05                    # step size, in particle spacings
 
 
+@njit(cache=True)
+def _pull(x, p, who, tau):
+    """Each particle's move. tau = 0: one leader per preference."""
+    n, dims = p.shape
+    e = np.exp((p - p.max()) / tau) if tau > 0 else p
+    out = np.zeros((n, 2))
+    for i in range(n):
+        for k in range(dims):
+            lead, total, fx, fy = who[i, 0], 0.0, 0.0, 0.0
+            for j in who[i]:
+                if tau > 0:
+                    total += e[j, k]
+                elif p[j, k] > p[lead, k]:
+                    lead = j
+            for j in (who[i] if tau > 0 else np.array([lead])):
+                dx, dy = x[j, 0] - x[i, 0], x[j, 1] - x[i, 1]
+                w = p[j, k] * (e[j, k] / total if tau > 0 else 1.0)
+                w /= max(np.sqrt(dx * dx + dy * dy), 1e-12)
+                fx += w * dx
+                fy += w * dy
+            out[i, 0] += p[i, k] * fx
+            out[i, 1] += p[i, k] * fy
+    return out
+
+
 class RingWorld(World):
     """`values` drive the motion. `prefs` is only for display: each particle's
     place in the target ring, scaled to [-1, 1]."""
@@ -38,7 +64,8 @@ class RingWorld(World):
 
     def load(self, name, seed=None):
         self.name = name
-        self.one, self.ring, self.spacing, self.n_nbr, self.tau = load(name)
+        self.one, self.ring, self.spacing, self.trained, self.tau = load(name)
+        self.n_nbr = self.trained            # how many neighbours each particle sees
         self.rule = 'original' if name == 'build_22_21_3' else 'softmax'
         self.reset(seed=seed)
 
@@ -52,6 +79,7 @@ class RingWorld(World):
         self.values = np.tile(self.one, (c, 1))
         self.prefs = np.tile((self.ring - self.ring.mean(0)) / T.RADIUS, (c, 1))
         self.pos = self._start()
+        self.n_nbr = min(self.n_nbr, c * n - 1)
         self.steps = 0
 
     def _start(self):
@@ -78,17 +106,8 @@ class RingWorld(World):
         who = self.nearest(self.n_nbr)
         if self.strangers:
             who = np.c_[who, self.rng.integers(0, n, (n, self.strangers))]
-        v = p[who]                                 # (N, neighbours, K)
-        if self.rule == 'original':
-            share = np.zeros_like(v)
-            np.put_along_axis(share, v.argmax(1)[:, None], 1.0, 1)
-        else:
-            share = np.exp((v - v.max(1, keepdims=True)) / self.tau)
-            share /= share.sum(1, keepdims=True)
-        pull = ((share * v) @ p[:, :, None])[..., 0]      # sum over preferences
-        way = self.pos[who] - self.pos[:, None]
-        way /= np.maximum(np.linalg.norm(way, axis=2, keepdims=True), 1e-12)
-        self.pos = self.pos + STEP * self.spacing * (pull[..., None] * way).sum(1)
+        tau = 0.0 if self.rule == 'original' else self.tau
+        self.pos = self.pos + STEP * self.spacing * _pull(self.pos, p, who, tau)
         self.steps += 1
 
     def scatter(self, share=1 / 3):

@@ -108,6 +108,19 @@ def main():
     w.step()
     err = np.abs(w.pos - run_original(x, w.values, 1, STEP * w.spacing, w.n_nbr)).max()
     check('viewer: an original step equals sim_minimal', err < 1e-8, f'(max diff {err:.0e})')
+    few = []
+    for s in range(10):
+        w = RingWorld(seed=s)
+        w.n_nbr = 10
+        for _ in range(3000):
+            w.step()
+        few.append(len(w.copies()[1]))
+    check('viewer: seeing 10 instead of 21, no ring forms', sum(few) == 0, f'({sum(few)} of 10)')
+    w = RingWorld(copies=3)
+    w.n_nbr, w.n_copies = 65, 1
+    w.reset()
+    w.step()
+    check('viewer: fewer copies lower the neighbour count to fit', w.n_nbr == 21)
     found = {}
     for separate in (True, False):
         w = RingWorld(copies=10, separate=separate)

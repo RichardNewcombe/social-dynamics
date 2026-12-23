@@ -46,8 +46,9 @@ from sim_rings.world import RingWorld, RINGS, RULES, MAX_COPIES
 POINT = VERT_3D.replace('gl_PointSize = 6.0;', 'gl_PointSize = size;').replace(
     'uniform mat4 mvp;', 'uniform mat4 mvp;\nuniform float size;')
 assert 'gl_PointSize = size' in POINT
-NEIGHBOURS = (6, 10, 15, 21, 30, 40, 60, 80, 120, 160, 200)
+NEIGHBOURS = (1, 2, 3, 4, 6, 10, 15, 21, 30, 40, 60, 80, 120, 160, 200)
 STRANGERS = (0, 1, 2, 4)
+MOST = 2000            # neighbours at most, to keep huge worlds from running out of memory
 NAMES = list(shapes.SHAPES)
 RING_NAMES = list(RINGS)
 MEASURE_EVERY = 0.5    # seconds between fits of the target (a few ms each)
@@ -167,7 +168,7 @@ def main():
         elif key == glfw.KEY_LEFT_BRACKET:
             world.n_nbr = max([k for k in NEIGHBOURS if k < world.n_nbr], default=NEIGHBOURS[0])
         elif key == glfw.KEY_RIGHT_BRACKET:
-            world.n_nbr = min([k for k in NEIGHBOURS if k > world.n_nbr], default=NEIGHBOURS[-1])
+            world.n_nbr = min([k for k in NEIGHBOURS if k > world.n_nbr], default=world.n_nbr)
         elif action != glfw.PRESS:
             return
         elif key == glfw.KEY_SPACE:
@@ -248,7 +249,8 @@ def main():
                                          'How many pairs move, one after another', True)
         else:
             if world.partners == 'nearest':
-                world.n_nbr = panel.slider('neighbours  [ ]', world.n_nbr, 3, 200, 'How many', True)
+                world.n_nbr = panel.slider('neighbours  [ ]', world.n_nbr, 1,
+                                           min(len(world.pos) - 1, MOST), 'How many', True)
             else:
                 world.keep = panel.slider('similar partners', world.keep, 0, 12,
                                           'How many to remember. 0 leaves only the strangers')
@@ -284,6 +286,10 @@ def main():
         rings.rule = panel.choice(
             {'original': 'one leader per preference', 'softmax': 'softmax blend of leaders'}, rings.rule,
             {'original': 'The rule of sim_minimal', 'softmax': 'As blurred as in training'})
+        everyone = len(rings.pos) - 1
+        rings.n_nbr = panel.slider('neighbours', rings.n_nbr, 1, everyone, 'How many of the nearest '
+                                   f'each particle sees, up to all {everyone}. The values were '
+                                   f'trained with {rings.trained}', everyone > 60)
         rings.strangers = panel.slider('strangers  [S]', rings.strangers, 0, 8, 'Random particles '
                                        'each one also sees per step. Not part of the training')
 
