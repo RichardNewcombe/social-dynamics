@@ -1,16 +1,24 @@
 """
 Particles that build shapes from their preferences.
 
-Each step, every particle links to some partners, every link wants a length,
-and one sparse linear solve moves everyone at once (mutual pulls, each
-anticipating where the others are going). Open space, no wrap-around.
+The simplest version (partners = 'pairs', see _pairs below): take two random
+particles, move both until they are as far apart as their preferences differ,
+repeat. Nothing else is needed to rebuild the shape.
+
+The other versions link every particle to some partners each step, every link
+wants a length, and one sparse linear solve moves everyone at once (mutual
+pulls, each anticipating where the others are going).
+Open space, no wrap-around.
 Lengths are in units of the shape: the target spans [-1, 1].
 
 Who are my partners?
   'nearest'  the n_nbr nearest particles in space, recomputed every step.
-  'similar'  the N_KEEP particles most like me that I have met so far. I meet
+  'pairs'    random pairs, one after another, `n_pairs` per step. No solve,
+             no neighbours, no memory.
+  'similar'  the `keep` particles most like me that I have met so far. I meet
              the N_LOOK nearest in space, and any strangers.
-  plus `strangers` particles picked at random each step (0 = purely local).
+  plus, except for 'pairs', `strangers` particles picked at random each step
+  (0 = purely local).
 
 What does a link want?
   'preference'  distance = |p_i - p_j|: how far I want to be from you is how
@@ -26,7 +34,7 @@ import numpy as np
 from numba import njit
 from scipy.spatial import cKDTree
 
-PARTNERS = ('nearest', 'similar')
+PARTNERS = ('nearest', 'similar', 'pairs')
 LENGTHS = ('preference', 'two', 'shared')
 N_KEEP, N_LOOK = 6, 8
 NEAR, FAR = 0.7, 1.5   # the two lengths in 'two' mode
@@ -35,6 +43,27 @@ PUSH = 0.05        # push per step in 'shared' mode, times |p_i.p_j|
 START = 1.125      # half-width of the random starting box
 STIFF = 1.0        # link stiffness times step size
 CG_TOL, CG_MAX = 1e-5, 500
+
+
+@njit(cache=True)
+def _pairs(pos, prefs, pick, mode):
+    """One pair at a time: move both, half the way each, to the right distance."""
+    for i, j in pick:
+        if i == j:
+            continue
+        gap = pos[j] - pos[i]
+        d = max(np.sqrt((gap ** 2).sum()), 1e-9)
+        if mode == 0:
+            want = np.sqrt(((prefs[i] - prefs[j]) ** 2).sum())
+        else:
+            dot = (prefs[i] * prefs[j]).sum()
+            if mode == 1:
+                want = NEAR if dot > 0 else FAR
+            else:                            # draw together, or push apart
+                want = SPACING if dot > 0 else d - PUSH * dot
+        move = 0.5 * (1.0 - want / d) * gap
+        pos[i] += move
+        pos[j] -= move
 
 
 @njit(cache=True)
@@ -193,10 +222,11 @@ def _solve(pos, prefs, links, mode, guess):
 
 class World:
     def __init__(self, prefs, dim=2, seed=0, partners='nearest', n_nbr=21,
-                 strangers=0, length='preference'):
+                 strangers=0, length='preference', keep=N_KEEP, n_pairs=500):
         self.prefs = np.asarray(prefs, np.float64)
         self.partners, self.n_nbr = partners, n_nbr
         self.strangers, self.length = strangers, length
+        self.keep, self.n_pairs = keep, n_pairs
         self.reset(dim, seed)
 
     def reset(self, dim=None, seed=None):
@@ -205,7 +235,7 @@ class World:
         self.rng = np.random.default_rng(self.seed)
         n = len(self.prefs)
         self.pos = self.rng.uniform(-START, START, (n, self.dim))
-        self.best = self.rng.integers(0, n, (n, N_KEEP))
+        self.best = self.rng.integers(0, n, (n, self.keep))
         self.steps = 0
         self.last_move = np.zeros_like(self.pos)
 
@@ -218,19 +248,37 @@ class World:
 
     def step(self):
         n = len(self.pos)
+        mode = LENGTHS.index(self.length)
+        if self.partners == 'pairs':
+            before = self.pos.copy()
+            _pairs(self.pos, self.prefs, self.rng.integers(0, n, (self.n_pairs, 2)), mode)
+            self.last_move, self.iterations = self.pos - before, 0
+            self.steps += 1
+            return
         far = self.rng.integers(0, n, (n, self.strangers))
         if self.partners == 'similar':
-            self.best = _more_similar(self.best, np.c_[self.nearest(N_LOOK), far], self.prefs)
+            self._resize_memory()
+            if self.keep:
+                self.best = _more_similar(self.best, np.c_[self.nearest(N_LOOK), far],
+                                          self.prefs)
             links = np.c_[self.best, far]
         else:
             links = np.c_[self.nearest(self.n_nbr), far]
         # the last move is a good first guess for this one
         dx, self.iterations = _solve(self.pos, self.prefs, links,
-                                     LENGTHS.index(self.length), self.last_move)
+                                     mode, self.last_move)
         if self.iterations < 0 or not np.isfinite(dx).all():
             raise RuntimeError('the linear solve did not converge')
         self.pos, self.last_move = self.pos + dx, dx
         self.steps += 1
+
+    def _resize_memory(self):
+        """`keep` may change while running: forget the least similar partners,
+        or leave empty places (-1) to fill."""
+        n, had = self.best.shape
+        if had != self.keep:
+            empty = np.full((n, max(self.keep - had, 0)), -1)
+            self.best = np.c_[self.best[:, :self.keep], empty]
 
     def scatter(self, share=1 / 3):
         """Throw a random share of the particles around and wipe their memory."""
@@ -238,7 +286,7 @@ class World:
         hit = self.rng.random(n) < share
         mid = np.median(self.pos, 0)
         self.pos[hit] = mid + self.rng.uniform(-START, START, (hit.sum(), self.dim))
-        self.best[hit] = self.rng.integers(0, n, (hit.sum(), N_KEEP))
+        self.best[hit] = self.rng.integers(0, n, (hit.sum(), self.best.shape[1]))
 
     def misfit(self, pairs=20000):
         """How far distances between random pairs are from the target

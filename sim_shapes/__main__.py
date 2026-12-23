@@ -12,7 +12,7 @@ left shows the same colours in the same places as the right.
 Everything is in the clickable panel. Shortcuts:
   Space pause, R restart, X scatter a third, Q/Esc quit, H hide the panel
   1-6   shape: smiley, circle, square, word, knot, random
-  N     partners: nearest <-> most similar met so far
+  N     partners: nearest -> most similar met so far -> random pairs
   [ ]   number of nearest neighbours down / up
   S     strangers per step: 0 -> 1 -> 2 -> 4 -> 0
   L     lengths: from preferences -> two for everyone -> one for everyone
@@ -204,13 +204,23 @@ def main():
                 st.update(word=word.strip(), shape='word', rebuild=True)
             panel.heading('Partners  [N]')
             world.partners = panel.choice(
-                {'nearest': 'nearest in space', 'similar': 'most similar met so far'}, world.partners,
-                {'nearest': 'Whoever is closest right now', 'similar': 'Remember the 6 particles most '
-                 'like me; meet the 8 nearest and any strangers'})
-            world.n_nbr = panel.slider('neighbours  [ ]', world.n_nbr, 3, 200,
-                                       "For 'nearest in space': how many", True)
-            world.strangers = panel.slider('strangers  [S]', world.strangers, 0, 8,
-                                           'Random particles each one meets per step, at any distance')
+                {'nearest': 'nearest in space', 'similar': 'most similar met so far',
+                 'pairs': 'random pairs, one at a time'}, world.partners,
+                {'nearest': 'Whoever is closest right now', 'similar': 'Remember the particles most '
+                 'like me; meet the 8 nearest and any strangers',
+                 'pairs': 'The simplest version: move two random particles to the right '
+                 'distance, repeat. No solver, no neighbours'})
+            if world.partners == 'pairs':
+                world.n_pairs = panel.slider('pairs per step', world.n_pairs, 1, 50000,
+                                             'How many pairs move, one after another', True)
+            else:
+                if world.partners == 'nearest':
+                    world.n_nbr = panel.slider('neighbours  [ ]', world.n_nbr, 3, 200, 'How many', True)
+                else:
+                    world.keep = panel.slider('similar partners', world.keep, 0, 12,
+                                              'How many to remember. 0 leaves only the strangers')
+                world.strangers = panel.slider('strangers  [S]', world.strangers, 0, 8, 'Random '
+                                               'particles each one meets per step, at any distance')
             panel.heading('Distance to partners  [L]')
             world.length = panel.choice(
                 {'preference': 'from preferences', 'two': 'two lengths for everyone',
@@ -333,10 +343,12 @@ def main():
         if now - t_rate >= 1.0:
             fps, sps = frames / (now - t_rate), counted / (now - t_rate)
             frames, counted, t_rate = 0, 0, now
+        partners = {'nearest': f'nearest {world.n_nbr}+{world.strangers}',
+                    'similar': f'similar {world.keep}+{world.strangers}',
+                    'pairs': f'pairs {world.n_pairs}'}[world.partners]
         glfw.set_window_title(window, (
             f"sim_shapes [{'running' if st['running'] else 'paused'}]  {st['shape']}  "
-            f"{world.partners}{f' {world.n_nbr}' if world.partners == 'nearest' else ''}"
-            f"+{world.strangers}  lengths: {world.length}  {world.dim}D  step {world.steps}  "
+            f"{partners}  lengths: {world.length}  {world.dim}D  step {world.steps}  "
             f"copies {len(sizes)}  misfit {misfit:.2f}  {sps:.0f} steps/s"))
 
     panel.close()

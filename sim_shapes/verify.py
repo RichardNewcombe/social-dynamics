@@ -5,7 +5,9 @@ Check the shape builder.   python -m sim_shapes.verify    (about a minute)
   2. neighbours and remembered partners against brute force
   3. the copy counter: finds 5 copies placed by hand, none in noise
   4. similar partners + strangers build one whole smiley, and it heals
-  5. 21 nearest neighbours alone build many partial copies instead
+  5. random pairs, one at a time, build and heal every shape without a solve
+  6. the number of remembered partners can be anything, and change while running
+  7. 21 nearest neighbours alone build many partial copies instead
 """
 
 import sys
@@ -101,6 +103,40 @@ def main():
         limit, copies = (0.1, 3) if name == 'word' else (0.01, 1)
         check(f'{name} builds and heals', built < limit and hurt > 0.2 and w.misfit() < limit
               and len(w.copies()[1]) <= copies, f'({len(w.copies()[1])} copy, misfit {built:.3f} -> scattered {hurt:.3f} -> {w.misfit():.3f})')
+
+    for name, dim in (('smiley', 2), ('circle', 2), ('square', 2), ('knot', 3)):
+        w = World(shapes.make(name, 2000, rng), dim=dim, partners='pairs', n_pairs=2000)
+        errors = []
+        for part in range(2):                    # build, then heal
+            for _ in range(200):
+                w.step()
+            errors.append(w.misfit())
+            w.scatter()
+        check(f'{name} from random pairs alone', max(errors) < 0.01,
+              f'(misfit {errors[0]:.0e}, healed {errors[1]:.0e})')
+    w = World(small, partners='pairs', n_pairs=1)
+    i, j = np.random.default_rng(0).integers(0, 400, 2)
+    while i == j or w.steps == 0:                # one pair ends exactly right, the rest stay
+        w.rng, r = np.random.default_rng(w.steps), np.random.default_rng(w.steps)
+        i, j = r.integers(0, 400, (1, 2))[0]
+        w.step()
+    apart = np.linalg.norm(w.pos[i] - w.pos[j]) - np.linalg.norm(small[i] - small[j])
+    check('a pair moves to its distance, nobody else moves', abs(apart) < 1e-12
+          and (np.abs(w.last_move).sum(1) > 0).sum() == 2)
+
+    for keep in (0, 1, 12):
+        w = World(small, partners='similar', strangers=1, keep=keep)
+        for _ in range(250):
+            w.step()
+        check(f'smiley with {keep} similar partners and 1 stranger', w.misfit() < 0.05,
+              f'(misfit {w.misfit():.3f})')
+    for keep in (3, 0, 9):                       # w starts with 12
+        w.keep = keep
+        w.scatter()
+        for _ in range(250):
+            w.step()
+        check(f'  changed to {keep} while running', w.best.shape == (400, keep) and w.misfit() < 0.05,
+              f'(misfit {w.misfit():.3f})')
 
     w = World(p)
     for _ in range(300):
