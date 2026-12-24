@@ -1,0 +1,63 @@
+"""
+Check that the drawn neighbourhood is the one the simulation uses, at the
+default sizes and others.
+
+    python -m sim_minimal.verify_neighbours
+"""
+
+import sys
+
+import numpy as np
+
+from . import fast, forces, sim, solve
+from .neighbours import look
+
+
+def main():
+    ok = True
+
+    def check(name, good, note=''):
+        nonlocal ok
+        ok &= bool(good)
+        print('OK  ' if good else 'FAIL', name, note, flush=True)
+
+    start, prefs = sim.init()
+    pos = start
+    for _ in range(300):
+        pos = fast.step(pos, prefs)
+    d, some = 1 / np.sqrt(sim.N), np.random.default_rng(0).choice(sim.N, 150, False)
+    angle = forces.start_angles(sim.N)
+
+    def drawn(x, law, **sizes):
+        return np.array([look(x, prefs, angle, i, law, **sizes)['pulls'].sum(0) for i in some])
+
+    for rule in solve.RULES:
+        for sizes in ({}, dict(n_nbr=5), dict(n_nbr=100), dict(n_nbr=60, within=1.5), dict(within=0.05)):
+            lead, w = solve.links(pos, prefs, rule, **sizes)
+            real = solve.move_direct(pos, lead, w, False)[some] / d
+            gap = np.abs(real - drawn(pos, 'leader', rule=rule, **sizes)).max(1)
+            # the original multiplies values in float32, hence 1e-7; a tie for
+            # the last place can go either way, so allow a couple
+            check(f'follow the leader, {rule} {sizes or "defaults"}', (gap > 1e-7).sum() <= 2,
+                  f'({(gap > 1e-7).sum()} of {len(some)} differ, median {np.median(gap):.0e})')
+    new = solve.step(pos, prefs, n_nbr=20)
+    check('changing the count changes the motion', not np.array_equal(new, fast.step(pos, prefs)))
+    a, b = pos, pos
+    for _ in range(50):
+        a, b = solve.step(a, prefs, n_nbr=21, within=solve.NO_LIMIT), fast.step(b, prefs)
+    check('21 nearest and no limit is the original, bit for bit', np.array_equal(a, b))
+
+    for law in forces.LAWS:
+        x = start
+        for _ in range(200):
+            x, _ = forces.step(x, prefs, angle, law)
+        for sizes in ({}, dict(n_far=60, bond_reach=1.2) if law == 'bonds' else dict(reach=2.0),
+                      dict(n_far=3) if law == 'bonds' else dict(reach=20.0)):
+            real = forces.moves(x, prefs, angle, law, **sizes)[0][some]
+            gap = np.abs(real - drawn(x, law, **sizes)).max()
+            check(f'{law} {sizes or "defaults"}', gap < 1e-9, f'(max diff {gap:.0e})')
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

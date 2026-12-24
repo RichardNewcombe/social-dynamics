@@ -15,7 +15,10 @@ Optional variants of the sim_minimal step. Three independent switches:
           True         everyone anticipates where the leaders they are drawn
                        to will be, by solving one sparse linear system
 
-With all switches off, step() is fast.step(), bit for bit.
+Who counts as a neighbour can also be changed: the n_nbr nearest, and of those
+only the ones `within` that many particle spacings (1 / sqrt(N)).
+
+With everything at its default, step() is fast.step(), bit for bit.
 
 Energy: H = sum over links of w * distance, w = own pref * leader's pref.
 With links held fixed, mutual + solve never raises H (up to the small distance
@@ -35,27 +38,35 @@ from .sim import K, N_NBR, STEP_SIZE
 RULES = ('highest', 'bestworst', 'softmax')
 TAU = 0.3          # default softmax temperature, in units of preference value
 N_REFINE = 2       # passes refreshing the link distances inside one solve
+NO_LIMIT = 20.0    # `within` at or above this means any distance
 MIN_DIST = 1e-5    # floor on link distance inside the solve
 
 
 @njit(parallel=True, cache=True)
-def _links(q, prefs, start, order, g, n_nbr, bestworst):
-    """Leaders (N, L) and link weights (N, L); L = K, or 2K for 'bestworst'."""
+def _links(q, prefs, start, order, g, n_nbr, limit, bestworst):
+    """Leaders (N, L) and link weights (N, L); L = K, or 2K for 'bestworst'.
+    A particle with nobody within `limit` leads itself, with weight 0."""
     n, k_dims = prefs.shape
     n_links = 2 * k_dims if bestworst else k_dims
     lead = np.empty((n, n_links), np.int64)
-    w = np.empty((n, n_links))
+    w = np.zeros((n, n_links))
     for blk in prange((n + fast.BLOCK - 1) // fast.BLOCK):
         bd = np.empty(n_nbr)
         bi = np.empty(n_nbr, np.int64)
         for i in range(blk * fast.BLOCK, min(n, (blk + 1) * fast.BLOCK)):
             fast._knn(i, q, start, order, g, bd, bi)
+            seen = 0
+            while seen < n_nbr and bd[seen] <= limit * limit:
+                seen += 1
+            if seen == 0:
+                lead[i] = i
+                continue
             for k in range(k_dims):
                 if bestworst:
                     own = np.float64(prefs[i, k])
                     hi = lo = own * np.float64(prefs[bi[0], k])
                     jhi = jlo = bi[0]
-                    for m in range(1, n_nbr):
+                    for m in range(1, seen):
                         v = own * np.float64(prefs[bi[m], k])
                         if v > hi:
                             hi, jhi = v, bi[m]
@@ -65,7 +76,7 @@ def _links(q, prefs, start, order, g, n_nbr, bestworst):
                     lead[i, k_dims + k], w[i, k_dims + k] = jlo, lo
                 else:
                     b = bi[0]
-                    for m in range(1, n_nbr):
+                    for m in range(1, seen):
                         if prefs[bi[m], k] > prefs[b, k]:
                             b = bi[m]
                     lead[i, k] = b
@@ -74,7 +85,7 @@ def _links(q, prefs, start, order, g, n_nbr, bestworst):
 
 
 @njit(parallel=True, cache=True)
-def _links_softmax(q, prefs, start, order, g, n_nbr, tau):
+def _links_softmax(q, prefs, start, order, g, n_nbr, limit, tau):
     """Every neighbour is a leader: ids (N, n_nbr) and weights (N, n_nbr).
 
         w_ij = sum_k  prefs[i, k] * share_ijk * prefs[j, k]
@@ -90,34 +101,47 @@ def _links_softmax(q, prefs, start, order, g, n_nbr, tau):
         share = np.empty(n_nbr)
         for i in range(blk * fast.BLOCK, min(n, (blk + 1) * fast.BLOCK)):
             fast._knn(i, q, start, order, g, bd, bi)
-            for m in range(n_nbr):
-                lead[i, m] = bi[m]
+            seen = 0
+            while seen < n_nbr and bd[seen] <= limit * limit:
+                seen += 1
+            for m in range(n_nbr):          # places left over: itself, weight 0
+                lead[i, m] = bi[m] if m < seen else i
+            if seen == 0:
+                continue
             for k in range(k_dims):
                 top = np.float64(prefs[bi[0], k])
-                for m in range(1, n_nbr):
+                for m in range(1, seen):
                     top = max(top, np.float64(prefs[bi[m], k]))
                 total = 0.0
-                for m in range(n_nbr):      # relative to the top: no overflow
+                for m in range(seen):       # relative to the top: no overflow
                     share[m] = np.exp((np.float64(prefs[bi[m], k]) - top) / tau)
                     total += share[m]
                 own = np.float64(prefs[i, k])
-                for m in range(n_nbr):
+                for m in range(seen):
                     w[i, m] += own * share[m] / total * np.float64(prefs[bi[m], k])
     return lead, w
 
 
-def links(pos, prefs, rule='highest', tau=TAU):
+def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT):
     """Who each particle responds to, and how strongly (+ toward, - away).
     tau is only used by the 'softmax' rule."""
     if rule not in RULES:
         raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
     q = pos % 1.0
-    start, order = fast._build_grid(q, fast.G)
+    q[q >= 1.0] = 0.0
+    n = len(q)
+    n_nbr = min(int(n_nbr), n - 1)
+    g = fast.G
+    if n_nbr != N_NBR:               # as many per cell as fast.G has, and odd,
+        g = max(3, int(np.sqrt(n / (n_nbr / 4)))) // 2 * 2 - 1   # to reach all round
+        g = min(max(g, 3), 101)
+    limit = within / np.sqrt(n) if within < NO_LIMIT else np.inf
+    start, order = fast._build_grid(q, g)
     if rule == 'softmax':
         if not tau > 0:
             raise ValueError(f"tau must be positive, got {tau!r}")
-        return _links_softmax(q, prefs, start, order, fast.G, N_NBR, float(tau))
-    return _links(q, prefs, start, order, fast.G, N_NBR, rule == 'bestworst')
+        return _links_softmax(q, prefs, start, order, g, n_nbr, limit, float(tau))
+    return _links(q, prefs, start, order, g, n_nbr, limit, rule == 'bestworst')
 
 
 def offsets(pos, lead):
@@ -180,18 +204,23 @@ def move_solved(pos, lead, w, mutual, h=STEP_SIZE):
     return dx
 
 
-def step(pos, prefs, rule='highest', mutual=False, solve=False, tau=TAU):
+def step(pos, prefs, rule='highest', mutual=False, solve=False, tau=TAU,
+         n_nbr=N_NBR, within=NO_LIMIT):
     """Advance one step; returns new positions."""
-    if rule == 'highest' and not mutual and not solve:
+    if (rule == 'highest' and not mutual and not solve
+            and n_nbr == N_NBR and within >= NO_LIMIT):
         return fast.step(pos, prefs)
-    lead, w = links(pos, prefs, rule, tau)
+    lead, w = links(pos, prefs, rule, tau, n_nbr, within)
     move = move_solved if solve else move_direct
     return (pos + move(pos, lead, w, mutual)) % 1.0
 
 
-def describe(rule='highest', mutual=False, solve=False, tau=TAU):
+def describe(rule='highest', mutual=False, solve=False, tau=TAU,
+             n_nbr=N_NBR, within=NO_LIMIT):
     name = {'highest': 'highest value', 'bestworst': 'best/worst match',
             'softmax': f'softmax tau {tau:.3g}'}[rule]
     return ', '.join((name,
                       'mutual' if mutual else 'one-sided',
-                      'solved' if solve else 'direct'))
+                      'solved' if solve else 'direct')
+                     + ((f'{n_nbr} nearest',) if n_nbr != N_NBR else ())
+                     + ((f'within {within:.3g}',) if within < NO_LIMIT else ()))

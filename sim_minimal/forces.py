@@ -13,8 +13,9 @@ the closer it is. Distances are in particle spacings (1 / sqrt(N)).
                the original rule (follow the highest value), much weaker.
 
 In every law particles take up space: after each move, any closer than `room`
-are pushed apart. Pairs pull equally on each other, and forces stop at REACH
-spacings.
+are pushed apart. Pairs pull equally on each other, except in the far part of
+'bonds'. Who is felt: everyone within `reach`, or for 'bonds' everyone within
+`bond_reach` plus the `n_far` nearest beyond it.
 """
 
 import numpy as np
@@ -25,7 +26,7 @@ from .fast import _build_grid, _knn, BLOCK
 LAWS = ('electric', 'gravity', 'magnet', 'bonds')
 PULL = 0.004         # step per unit of force
 ROOM = 0.35
-REACH = 8.0
+REACH = 8.0          # at most 20, so that nobody is met twice round the edge
 PASSES = 6           # rounds of separating overlapping particles, every step
 MAX_MOVE = 0.08      # most a particle moves in one step
 MAGNET = 0.03        # magnet strength, on the scale of the electric force
@@ -38,12 +39,12 @@ def start_angles(n, seed=0):
 
 
 @njit(parallel=True, cache=True)
-def _pairs(q, p, angle, law, pull, room, d, start, order, g):
-    """Moves (in spacings) and turns from all pairs closer than REACH."""
+def _pairs(q, p, angle, law, pull, room, reach, d, start, order, g):
+    """Moves (in spacings) and turns from all pairs closer than reach."""
     n, dims = p.shape
     move, turn = np.zeros((n, 2)), np.zeros(n)
     cos, sin = np.cos(angle), np.sin(angle)
-    rings = min(int(np.ceil(REACH * d * g)), (g - 1) // 2)
+    rings = min(int(np.ceil(reach * d * g)), (g - 1) // 2)
     for i in prange(n):
         ci, si = cos[i], sin[i]
         cx, cy = int(q[i, 0] * g), int(q[i, 1] * g)
@@ -59,7 +60,7 @@ def _pairs(q, p, angle, law, pull, room, d, start, order, g):
                     dx -= np.round(dx)
                     dy -= np.round(dy)
                     r = np.sqrt(dx * dx + dy * dy) / d
-                    if r > REACH:
+                    if r > reach:
                         continue
                     r = max(r, 1e-6)
                     ux, uy = dx / d / r, dy / d / r        # towards j
@@ -86,17 +87,18 @@ def _pairs(q, p, angle, law, pull, room, d, start, order, g):
 
 
 @njit(parallel=True, cache=True)
-def _bonds(q, p, pull, room, d, start, order, g):
+def _bonds(q, p, pull, room, bond_reach, n_far, d, start, order, g):
     n, dims = p.shape
     move = np.zeros((n, 2))
     far = 5 * pull                      # the default is 1/50 of a spacing
-    n_nbr = min(55, n - 1)
+    n_near = min(max(34, int(6 * (bond_reach / max(room, 0.1)) ** 2) + 10), 200)
+    n_nbr = min(n_near + n_far, n - 1)
     for blk in prange((n + BLOCK - 1) // BLOCK):
         bd, bi = np.empty(n_nbr), np.empty(n_nbr, np.int64)
         for i in range(blk * BLOCK, min(n, (blk + 1) * BLOCK)):
             _knn(i, q, start, order, g, bd, bi)
             m = 0
-            while m < n_nbr and bi[m] >= 0 and np.sqrt(bd[m]) < BOND_REACH * d:
+            while m < n_nbr and bi[m] >= 0 and np.sqrt(bd[m]) < bond_reach * d:
                 j, r = bi[m], np.sqrt(bd[m]) / d
                 dot = a = b = 0.0
                 for k in range(dims):
@@ -110,7 +112,7 @@ def _bonds(q, p, pull, room, d, start, order, g):
                 move[i, 0] += f * (dx - np.round(dx)) / d
                 move[i, 1] += f * (dy - np.round(dy)) / d
                 m += 1
-            end = min(n_nbr, m + N_FAR)
+            end = min(n_nbr, m + n_far)
             if end == m:
                 continue
             for k in range(dims):
@@ -165,7 +167,8 @@ def separate(pos, room):
     return pos % 1.0
 
 
-def moves(pos, prefs, angle, law, pull=PULL, room=ROOM):
+def moves(pos, prefs, angle, law, pull=PULL, room=ROOM, reach=REACH,
+          bond_reach=BOND_REACH, n_far=N_FAR):
     """What the law asks of each particle: (move in spacings, turn)."""
     n = len(pos)
     d = 1 / np.sqrt(n)
@@ -174,15 +177,16 @@ def moves(pos, prefs, angle, law, pull=PULL, room=ROOM):
     p = prefs.astype(np.float64)
     if law == 'bonds':
         g = max(1, int(np.sqrt(n / 5)))
-        return _bonds(q, p, pull, room, d, *_build_grid(q, g), g), np.zeros(n)
+        return _bonds(q, p, pull, room, bond_reach, n_far, d, *_build_grid(q, g), g), np.zeros(n)
     g = max(3, int(np.sqrt(n) / 2))
-    return _pairs(q, p, angle, LAWS.index(law), pull, room, d, *_build_grid(q, g), g)
+    return _pairs(q, p, angle, LAWS.index(law), pull, room, float(reach), d, *_build_grid(q, g), g)
 
 
-def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None):
+def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None, **who):
     """Advance one step. Returns (new positions, new magnet directions).
-    jiggle: size of the random kick each step, in spacings (needs rng)."""
-    move, turn = moves(pos, prefs, angle, law, pull, room)
+    jiggle: size of the random kick each step, in spacings (needs rng).
+    who: reach, or bond_reach and n_far (see moves)."""
+    move, turn = moves(pos, prefs, angle, law, pull, room, **who)
     size = np.sqrt((move ** 2).sum(axis=1, keepdims=True))
     move *= np.minimum(1.0, MAX_MOVE / np.maximum(size, 1e-12))
     if jiggle > 0:

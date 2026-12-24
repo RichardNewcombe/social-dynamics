@@ -47,7 +47,11 @@ class Panel:
         imgui.backends.glfw_new_frame()
         imgui.new_frame()
         imgui.set_next_window_pos(imgui.ImVec2(10, 10), imgui.Cond_.first_use_ever.value)
-        imgui.set_next_window_size(imgui.ImVec2(self.width, 0), imgui.Cond_.first_use_ever.value)
+        # as tall as its contents need, scrolling if that is taller than the window
+        tallest = max(100, imgui.get_io().display_size.y - 20)
+        imgui.set_next_window_size_constraints(imgui.ImVec2(self.width, 0),
+                                               imgui.ImVec2(self.width, tallest))
+        imgui.set_next_window_size(imgui.ImVec2(self.width, 0))
         imgui.set_next_window_bg_alpha(0.85)
         return imgui.begin(title)[0]
 
@@ -106,7 +110,7 @@ class Panel:
         flags = imgui.SliderFlags_.always_clamp.value
         if log:
             flags |= imgui.SliderFlags_.logarithmic.value
-        imgui.set_next_item_width(self.width * 0.45)
+        imgui.set_next_item_width(self.width * 0.41)
         value = imgui.slider_int(label, int(value), lo, hi, '%d', flags)[1]
         self._tip(tip)
         return value
@@ -116,14 +120,14 @@ class Panel:
         flags = imgui.SliderFlags_.always_clamp.value
         if log:
             flags |= imgui.SliderFlags_.logarithmic.value
-        imgui.set_next_item_width(self.width * 0.45)
+        imgui.set_next_item_width(self.width * 0.41)
         value = imgui.slider_float(label, float(value), lo, hi, '%.3f', flags)[1]
         self._tip(tip)
         return value
 
     def text_input(self, label, value, tip=''):
         """Returns (text, entered): entered is True when Enter is pressed."""
-        imgui.set_next_item_width(self.width * 0.45)
+        imgui.set_next_item_width(self.width * 0.41)
         entered, value = imgui.input_text(label, value, imgui.InputTextFlags_.enter_returns_true.value)
         self._tip(tip)
         return value, entered

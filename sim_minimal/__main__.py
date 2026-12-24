@@ -1,7 +1,8 @@
 """
-Minimal real-time viewer. Left: particles in space. Right: fading trails, or
-the 3D preference space with each particle at its preference vector,
-coloured by how much it moves (see movestats.py).
+Minimal real-time viewer. Left: particles in space, with the neighbourhood of
+one picked particle drawn on top. Right: fading trails, a close-up of that
+neighbourhood, or the 3D preference space with each particle at its preference
+vector, coloured by how much it moves (see movestats.py).
 
     python -m sim_minimal              # the original law
     python -m sim_minimal electric     # or gravity, magnet, bonds (forces.py)
@@ -11,7 +12,11 @@ does; drag its title to move it). The same options as keys:
   H           hide / show the panel
   Space pause, R reset, Q/Esc quit
   Up/Down     render every N steps (+1 / -1, hold to repeat)
-  P           right panel: trails <-> 3D preference space
+  Click       pick the particle whose neighbourhood is shown (left or close-up)
+  N           show / hide the neighbourhood: rings = its edges, bright = seen,
+              blue line = pulls the picked one closer, orange = pushes it away
+  - / =       smaller / larger neighbourhood (each law has its own measure)
+  P           right panel: trails -> neighbourhood close-up -> 3D preferences
   C           left panel colours: preferences <-> movement measure
   M           movement measure: spread / confinement / speed
   [ / ]       movement window W (halve / double, in steps)
@@ -35,6 +40,7 @@ import moderngl
 import numpy as np
 
 from . import forces, sim, solve
+from .neighbours import look
 from .movestats import MoveStats, MODES, colors_for
 from .panel import Panel, COLUMN
 from .window import glfw
@@ -43,6 +49,8 @@ TRAIL_DECAY = 0.98
 POINT_SIZE = 3.0
 PREF_POINT_SIZE = 6.0
 TAU_RANGE = 0.005, 2.0
+VIEWS = 'trails', 'closeup', 'prefs'
+TOWARD, AWAY = (0.35, 0.75, 1.0), (1.0, 0.55, 0.15)     # line colours
 JIGGLES = 0.0, 0.01, 0.02, 0.04
 LAWS = {'leader': 'Follow the leader', 'electric': 'Electric: opposites attract',
         'gravity': 'Gravity: like attracts like', 'magnet': 'Magnets that can turn',
@@ -139,6 +147,63 @@ in vec3 v_color;
 out vec4 fragColor;
 void main() { fragColor = vec4(v_color, 1.0); }
 '''
+
+
+# The picked particle's surroundings. Close-up: every particle, placed relative
+# to the picked one the short way round the edge. Overlay: rings, lines, dots.
+CLOSE_VERT = '''
+#version 410 core
+in vec2 in_pos;
+in vec3 in_color;
+in float in_seen;
+uniform vec2 centre;
+uniform float zoom;
+uniform float size;
+out vec3 v_color;
+void main() {
+    vec2 d = in_pos - centre;
+    gl_Position = vec4((d - round(d)) * zoom, 0.0, 1.0);
+    gl_PointSize = size;
+    v_color = in_color * mix(0.3, 1.0, in_seen);
+}
+'''
+
+OVERLAY_VERT = '''
+#version 410 core
+in vec2 in_pos;
+in vec3 in_color;
+uniform vec2 origin;
+uniform float scale;
+uniform float size;
+out vec3 v_color;
+void main() {
+    gl_Position = vec4(in_pos * scale + origin, 0.0, 1.0);
+    gl_PointSize = size;
+    v_color = in_color;
+}
+'''
+
+
+def overlay(seen, colors, i, d):
+    """Vertices (x, y, r, g, b), x and y relative to the picked particle i:
+    lines (rings, then one per pull), then dots (the seen ones, then i)."""
+    a = np.linspace(0, 2 * np.pi, 97)
+    ring = np.stack([np.cos(a), np.sin(a)], 1)
+    ring = np.stack([ring[:-1], ring[1:]], 1).reshape(-1, 2)
+    grey = np.full((len(ring), 3), 0.55)
+    lines = [np.hstack([ring * r * d, grey]) for r in seen['circles']]
+    size = np.linalg.norm(seen['pulls'], axis=1)
+    if size.max(initial=0) > 0:
+        on = size > 0.02 * size.max()
+        towards = (seen['pulls'] * seen['offsets']).sum(1)[on] > 0
+        shade = (0.25 + 0.75 * np.sqrt(size[on] / size.max()))[:, None]
+        col = np.where(towards[:, None], TOWARD, AWAY) * shade
+        ends = np.hstack([seen['offsets'][on] * d, col])
+        starts = np.hstack([np.zeros((len(ends), 2)), col])
+        lines.append(np.stack([starts, ends], 1).reshape(-1, 5))
+    dots = np.vstack([np.hstack([seen['offsets'] * d, colors[seen['ids']]]), [[0, 0, 1, 1, 1]]])
+    lines = np.vstack(lines)
+    return np.vstack([lines, dots]).astype('f4'), len(lines), len(dots)
 
 
 def axes_geometry():
@@ -316,6 +381,16 @@ def main():
     vao_axes = ctx.vertex_array(prog_line, [(ctx.buffer(ax_v.tobytes()), '3f', 'in_p'),
                                             (ctx.buffer(ax_c.tobytes()), '3f', 'in_color')])
     retina = fb_w / glfw.get_window_size(window)[0]
+    prog_close = ctx.program(vertex_shader=CLOSE_VERT, fragment_shader=DOT_FRAG)
+    prog_dots = ctx.program(vertex_shader=OVERLAY_VERT, fragment_shader=DOT_FRAG)
+    prog_lines = ctx.program(vertex_shader=OVERLAY_VERT, fragment_shader=LINE_FRAG)
+    vbo_seen = ctx.buffer(reserve=sim.N * 4)
+    vbo_over = ctx.buffer(reserve=(4 * 200 + 4 * sim.N) * 5 * 4)
+    vao_close, vao_close_move = (ctx.vertex_array(prog_close, [
+        (vbo_pos, '2f', 'in_pos'), (c, '3f', 'in_color'), (vbo_seen, '1f', 'in_seen')])
+        for c in (vbo_col, vbo_move))
+    vao_lines, vao_marks = (ctx.vertex_array(p, [(vbo_over, '2f 3f', 'in_pos', 'in_color')])
+                            for p in (prog_lines, prog_dots))
     label_tex, labels, cell_w, cell_h = make_labels(ctx, int(15 * retina))
     prog_label = ctx.program(vertex_shader=LABEL_VERT, fragment_shader=LABEL_FRAG)
     prog_label['tex'] = 1
@@ -339,9 +414,12 @@ def main():
         ctx.clear(0, 0, 0)
     ctx.enable(moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
 
-    state = dict(running=True, render_every=1, reset=False, pref_view=True,
+    state = dict(running=True, render_every=1, reset=False, view='trails',
                  color_move=False, mode=0, rotate=True,
                  rule='highest', mutual=False, solve=False, tau=solve.TAU,
+                 n_nbr=sim.N_NBR, within=solve.NO_LIMIT, reach=forces.REACH,
+                 bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
+                 near=True, picked=int(((pos - 0.5) ** 2).sum(1).argmin()), zoom=None,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
                  panel=True,
                  yaw=np.radians(35), pitch=np.radians(20), drag=None)
@@ -349,8 +427,9 @@ def main():
     def on_key(win, key, scancode, action, mods):
         if panel.wants_keyboard():
             return                 # typing a number into a slider
-        if action == glfw.REPEAT and key in (glfw.KEY_UP, glfw.KEY_DOWN):
-            action = glfw.PRESS  # holding Up/Down keeps stepping
+        if action == glfw.REPEAT and key in (glfw.KEY_UP, glfw.KEY_DOWN,
+                                             glfw.KEY_MINUS, glfw.KEY_EQUAL):
+            action = glfw.PRESS  # holding these keeps stepping
         if action != glfw.PRESS:
             return
         if key == glfw.KEY_SPACE:
@@ -362,7 +441,13 @@ def main():
         elif key == glfw.KEY_DOWN:
             state['render_every'] = max(1, state['render_every'] - 1)
         elif key == glfw.KEY_P:
-            state['pref_view'] = not state['pref_view']
+            state['view'] = VIEWS[(VIEWS.index(state['view']) + 1) % len(VIEWS)]
+        elif key == glfw.KEY_N:
+            state['near'] = not state['near']
+        elif key in (glfw.KEY_MINUS, glfw.KEY_EQUAL):
+            name, lo, hi, by = {'leader': ('n_nbr', 1, 100, 1), 'bonds': ('n_far', 1, 100, 1)
+                                }.get(state['law'], ('reach', 1.0, 20.0, 0.5))
+            state[name] = min(hi, max(lo, state[name] + (by if key == glfw.KEY_EQUAL else -by)))
         elif key == glfw.KEY_C:
             state['color_move'] = not state['color_move']
         elif key == glfw.KEY_M:
@@ -395,16 +480,26 @@ def main():
             glfw.set_window_should_close(win, True)
     glfw.set_key_callback(window, on_key)
 
-    # Drag in the right panel to rotate the 3D view
+    # Click a particle to see its neighbourhood; drag the 3D view to rotate it
     def on_button(win, button, action, mods):
         if button != glfw.MOUSE_BUTTON_LEFT:
             return
         x, y = glfw.get_cursor_pos(win)
-        if (action == glfw.PRESS and not panel.wants_mouse()
-                and x > (glfw.get_window_size(win)[0] + COLUMN) / 2):
-            state['drag'] = (x, y)
-        elif action == glfw.RELEASE:
+        if action == glfw.RELEASE:
             state['drag'] = None
+        elif not panel.wants_mouse() and x > COLUMN:
+            w, h = glfw.get_window_size(win)
+            side = (w - COLUMN) / 2
+            right = x > COLUMN + side
+            if right and state['view'] == 'prefs':
+                state['drag'] = (x, y)
+            elif not right or (state['view'] == 'closeup' and state['zoom']):
+                at = np.array([(x - COLUMN) % side / side, 1 - y / h])
+                if right:
+                    at = pos[state['picked']] + (2 * at - 1) / state['zoom']
+                gap = pos - at
+                state['picked'] = int(((gap - np.round(gap)) ** 2).sum(1).argmin())
+                state['near'] = True
     glfw.set_mouse_button_callback(window, on_button)
 
     def on_cursor(win, x, y):
@@ -415,6 +510,8 @@ def main():
             state['drag'] = (x, y)
     glfw.set_cursor_pos_callback(window, on_cursor)
     panel = Panel(window)          # after the callbacks: it passes events on
+
+    seen_now = []                  # what the picked particle sees, this frame
 
     def draw_leader_options():
         panel.heading('Rule  [L]')
@@ -428,10 +525,11 @@ def main():
                           'away from the worst match',
              'softmax': 'In each preference every neighbour leads a little, the\n'
                         'highest values most. Tau sets how sharp that is'})
-        state['tau'] = panel.slider_float(
-            'Tau  [ , / . ]', state['tau'], *TAU_RANGE,
-            'Softmax rule only. Small: close to one leader, the original rule.\n'
-            'Large: a blend of all 21 neighbours', log=True)
+        if state['rule'] == 'softmax':
+            state['tau'] = panel.slider_float(
+                'Tau  [ , / . ]', state['tau'], *TAU_RANGE,
+                'Small: close to one leader, the original rule.\n'
+                'Large: a blend of all 21 neighbours', log=True)
         state['mutual'] = panel.checkbox(
             'Mutual pulls  [B]', state['mutual'],
             'Both ends of a link move. Off: only the follower moves')
@@ -439,6 +537,42 @@ def main():
             'Solved step  [V]', state['solve'],
             "Move to where the leaders will be, not where they are:\n"
             'one linear solve per step. Slower')
+
+    def draw_neighbourhood_options():
+        panel.heading('Neighbourhood  [N]')
+        state['near'] = panel.checkbox(
+            'Show for one particle', state['near'],
+            'Click any particle to pick it. Rings: edges of the neighbourhood.\n'
+            'Blue lines pull it closer, orange push it away; brighter = stronger.\n'
+            'Pulls under 2% of the strongest are not drawn')
+        if state['law'] == 'leader':
+            state['n_nbr'] = panel.slider(
+                'Nearest  [- / =]', state['n_nbr'], 1, 100,
+                'How many of the nearest particles each one looks at.\n'
+                'The ring grows in empty regions and shrinks in crowded ones')
+            state['within'] = panel.slider_float(
+                'Within', state['within'], 0.2, solve.NO_LIMIT,
+                'Ignore any of them farther than this, in average spacings.\n'
+                'All the way right: no limit, the original')
+        elif state['law'] == 'bonds':
+            state['bond_reach'] = panel.slider_float(
+                'Bond reach', state['bond_reach'], 0.35, 1.5,
+                'Similar particles closer than this bond firmly, in average spacings')
+            state['n_far'] = panel.slider(
+                'Nearest beyond  [- / =]', state['n_far'], 1, 100,
+                'How many of the nearest beyond the bonds each one looks at\n'
+                'to find its leaders')
+        else:
+            state['reach'] = panel.slider_float(
+                'Reach  [- / =]', state['reach'], 1.0, 20.0,
+                'Everyone within this distance is felt, in average spacings,\n'
+                'more strongly the closer they are')
+        if state['near'] and seen_now:
+            s = seen_now[0]
+            size = np.linalg.norm(s['pulls'], axis=1)
+            panel.text(f"Particle {state['picked']} sees {len(s['ids'])}, out to "
+                       f"{s['circles'][-1]:.1f} spacings. Lines: the "
+                       f"{(size > 0.02 * size.max(initial=0)).sum()} that matter most")
 
     def draw_panel(status):
         if not state['panel']:
@@ -472,12 +606,17 @@ def main():
                     'Random kick each step, like temperature. In the electric law,\n'
                     'about 0.02 lets clumps trade particles; 0.04 breaks many up')
 
+            draw_neighbourhood_options()
             panel.heading('Right view  [P]')
-            state['pref_view'] = panel.choice(
-                {True: '3D preference space', False: 'Trails'}, state['pref_view'],
-                {True: 'Each particle at its preference vector, coloured by movement.\n'
-                       'Drag to rotate', False: 'Where particles have been, fading'})
-            state['rotate'] = panel.checkbox('Auto-rotate  [O]', state['rotate'])
+            state['view'] = panel.choice(
+                {'trails': 'Trails', 'closeup': 'Neighbourhood close-up',
+                 'prefs': '3D preference space'}, state['view'],
+                {'trails': 'Where particles have been, fading',
+                 'closeup': 'Follows the picked particle. Click another to move to it',
+                 'prefs': 'Each particle at its preference vector, coloured by movement.\n'
+                          'Drag to rotate'})
+            if state['view'] == 'prefs':
+                state['rotate'] = panel.checkbox('Auto-rotate  [O]', state['rotate'])
             panel.heading('Left view colours  [C]')
             state['color_move'] = panel.choice(
                 {False: 'Direction' if state['law'] == 'magnet' else 'Preferences',
@@ -485,15 +624,16 @@ def main():
                 {False: 'Red, green, blue = the three preferences\n(magnets: where each one points)',
                  True: 'Purple = low, yellow = high, by the measure below'})
 
-            panel.heading('Movement measure  [M]')
-            state['mode'] = panel.choice(
-                dict(enumerate(MODES)), state['mode'],
-                dict(enumerate(('How far it ranges around its average position',
-                                'Range compared with moving straight: 0 = jitters in place',
-                                'Average step length'))))
-            stats.window = panel.slider(
-                'Window W  [ [ / ] ]', stats.window, 10, 20000,
-                'Steps the measure looks back over', log=True)
+            if state['view'] == 'prefs' or state['color_move']:
+                panel.heading('Movement measure  [M]')
+                state['mode'] = panel.choice(
+                    dict(enumerate(MODES)), state['mode'],
+                    dict(enumerate(('How far it ranges around its average position',
+                                    'Range compared with moving straight: 0 = jitters in place',
+                                    'Average step length'))))
+                stats.window = panel.slider(
+                    'Window W  [ [ / ] ]', stats.window, 10, 20000,
+                    'Steps the measure looks back over', log=True)
 
             panel.heading('Status')
             panel.text(status)
@@ -507,6 +647,7 @@ def main():
     t_last = time.perf_counter()
     lo = hi = 0.0
     shown_angle = False
+    spacing = 1 / np.sqrt(sim.N)
 
     while not glfw.window_should_close(window):
         glfw.poll_events()
@@ -523,14 +664,15 @@ def main():
         # Every step updates the movement stats and the trail image (decay
         # into trail2, splat on top, swap); only presenting to the screen is
         # skipped for render_every > 1, so it all looks the same at any speed.
-        variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau')}
+        variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
+        who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds' else ('reach',))}
         if state['running']:
             for _ in range(state['render_every']):
                 if state['law'] == 'leader':
                     new_pos = solve.step(pos, prefs, **variant)
                 else:
                     new_pos, angle = forces.step(pos, prefs, angle, state['law'], state['pull'],
-                                                 state['room'], state['jiggle'], kicks)
+                                                 state['room'], state['jiggle'], kicks, **who)
                 stats.update(pos, new_pos)
                 pos = new_pos
                 step_count += 1
@@ -550,7 +692,7 @@ def main():
             shown_angle = magnets
 
         mode = MODES[state['mode']]
-        if state['pref_view'] or state['color_move']:
+        if state['view'] == 'prefs' or state['color_move']:
             move_col, lo, hi = colors_for(stats.value(mode), mode)
             vbo_move.write(move_col.tobytes())
 
@@ -559,16 +701,47 @@ def main():
             state['yaw'] += np.radians(12) * (now - t_last)
         t_last = now
 
-        # Screen: particles left; trails or 3D preference space right
+        seen_now.clear()
+        if state['near'] or state['view'] == 'closeup':
+            i = state['picked']
+            seen = look(pos, prefs, angle, i, state['law'],
+                        **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
+                                                 'room', 'reach', 'bond_reach', 'n_far')})
+            seen_now.append(seen)
+            verts, n_lines, n_marks = overlay(seen, angle_colors(angle) if magnets else colors,
+                                              i, spacing)
+            vbo_over.write(verts.tobytes())
+            flags = np.zeros(sim.N, 'f4')
+            flags[seen['ids']] = flags[i] = 1
+            vbo_seen.write(flags.tobytes())
+            zoom = 0.85 / (max(seen['circles'][-1], 2 * forces.ROOM) * spacing)
+            old = state['zoom'] or zoom        # glide, so it does not flicker
+            state['zoom'] = old * (zoom / old) ** 0.15
+
+        def draw_overlay(origin, scale, size):
+            for prog in (prog_lines, prog_dots):
+                prog['origin'].value, prog['scale'].value = tuple(origin), scale
+                prog['size'].value = size
+            vao_lines.render(moderngl.LINES, vertices=n_lines)
+            vao_marks.render(moderngl.POINTS, vertices=n_marks, first=n_lines)
+
+        # Screen: particles left; trails, close-up or 3D preference space right
         ctx.screen.use()
         ctx.viewport = (0, 0, fb_w, fb_h)
         ctx.clear(0, 0, 0)
         ctx.viewport = (panel_w, 0, view_w, fb_h)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         (vao_dots_move if state['color_move'] else vao_dots).render(moderngl.POINTS)
+        if state['near']:
+            at, edge = pos[i] % 1.0, seen['circles'][-1] * spacing
+            for sx in (-1, 0, 1):              # again where it wraps round the edge
+                for sy in (-1, 0, 1):
+                    x, y = at[0] + sx, at[1] + sy
+                    if -edge < x < 1 + edge and -edge < y < 1 + edge:
+                        draw_overlay((2 * x - 1, 2 * y - 1), 2.0, 2.5 * retina)
         ctx.viewport = (panel_w + view_w, 0, view_w, fb_h)
         ctx.blend_func = moderngl.ONE, moderngl.ZERO
-        if state['pref_view']:
+        if state['view'] == 'prefs':
             mvp = camera(state['yaw'], state['pitch'], view_w / fb_h).tobytes()
             prog_3d['mvp'].write(mvp)
             prog_line['mvp'].write(mvp)
@@ -581,13 +754,24 @@ def main():
             label_tex.use(1)
             ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
             vao_label.render(moderngl.TRIANGLES)
+        elif state['view'] == 'closeup':
+            ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+            size = 7 * retina
+            if state['law'] != 'leader':       # drawn at the room each one keeps
+                size = float(np.clip(state['room'] * spacing * state['zoom'] * fb_h / 2,
+                                     3 * retina, 60 * retina))
+            prog_close['centre'].value = tuple(pos[i] % 1.0)
+            prog_close['zoom'].value, prog_close['size'].value = state['zoom'], size
+            draw_overlay((0.0, 0.0), state['zoom'], 0.4 * size)
+            (vao_close_move if state['color_move'] else vao_close).render(moderngl.POINTS)
+            vao_marks.render(moderngl.POINTS, vertices=1, first=n_lines + n_marks - 1)
         else:
             trail[0].use(0)
             quad['mode'] = 1
             vao_quad.render(moderngl.TRIANGLE_STRIP)
         ctx.viewport = (0, 0, fb_w, fb_h)
         info = f'Step {step_count}   {sps:.0f} steps/s   {fps:.0f} FPS'
-        if state['pref_view'] or state['color_move']:
+        if state['view'] == 'prefs' or state['color_move']:
             info += f'\n{mode}: purple {lo:.3g} .. yellow {hi:.3g}'
         draw_panel(info)
         glfw.swap_buffers(window)
@@ -603,7 +787,7 @@ def main():
         title = (f"sim_minimal [{status}]  {rule}  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")
-        if state['pref_view'] or state['color_move']:
+        if state['view'] == 'prefs' or state['color_move']:
             title += (f"  |  colour: {mode}, W={stats.window}, "
                       f"purple {lo:.3g} .. yellow {hi:.3g}")
         glfw.set_window_title(window, title)
