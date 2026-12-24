@@ -3,7 +3,8 @@ Minimal real-time viewer. Left: particles in space. Right: fading trails, or
 the 3D preference space with each particle at its preference vector,
 coloured by how much it moves (see movestats.py).
 
-    python -m sim_minimal
+    python -m sim_minimal              # the original law
+    python -m sim_minimal electric     # or gravity, magnet, bonds (forces.py)
 
 Every option is in the clickable panel at the top left (hover for what it
 does; drag its title to move it). The same options as keys:
@@ -14,6 +15,9 @@ does; drag its title to move it). The same options as keys:
   C           left panel colours: preferences <-> movement measure
   M           movement measure: spread / confinement / speed
   [ / ]       movement window W (halve / double, in steps)
+  F           law: follow the leader -> electric -> gravity -> magnet -> bonds
+  J           jiggle: off -> 0.01 -> 0.02 -> 0.04 (not for follow the leader)
+              L, B, V and tau below belong to follow the leader only
   L           rule: highest value leads -> best / worst match -> softmax
   , / .       softmax temperature tau (halve / double); small = one clear
               leader, large = a blend of all 21 neighbours
@@ -25,11 +29,12 @@ does; drag its title to move it). The same options as keys:
 Window title shows the rule, step count, speed and the colour scale.
 """
 
+import sys
 import time
 import moderngl
 import numpy as np
 
-from . import sim, solve
+from . import forces, sim, solve
 from .movestats import MoveStats, MODES, colors_for
 from .panel import Panel, COLUMN
 from .window import glfw
@@ -38,6 +43,20 @@ TRAIL_DECAY = 0.98
 POINT_SIZE = 3.0
 PREF_POINT_SIZE = 6.0
 TAU_RANGE = 0.005, 2.0
+JIGGLES = 0.0, 0.01, 0.02, 0.04
+LAWS = {'leader': 'Follow the leader', 'electric': 'Electric: opposites attract',
+        'gravity': 'Gravity: like attracts like', 'magnet': 'Magnets that can turn',
+        'bonds': 'Strong near, weak far'}
+LAW_TIPS = {
+    'leader': 'The original: respond to the highest values among the 21 nearest',
+    'electric': 'Opposite values attract, similar values repel. Clumps cancel\n'
+                'out inside, so outsiders feel only what is left over',
+    'gravity': 'Similar values attract, opposite values repel. Nothing cancels:\n'
+               'bigger clumps pull harder',
+    'magnet': 'Each particle is a small magnet; colour shows where it points.\n'
+              'Preference 0 sets its strength',
+    'bonds': 'Similar particles bond firmly when close. Beyond that, a weak\n'
+             'version of follow the leader'}
 
 POINT_VERT = '''
 #version 410 core
@@ -245,7 +264,15 @@ def camera(yaw, pitch, aspect):
     return (proj @ view @ rx @ ry).T.astype('f4')
 
 
+def angle_colors(angle):
+    """Red, green, blue round the circle of directions."""
+    return (0.5 + 0.5 * np.cos(angle[:, None] - 2 * np.pi / 3 * np.arange(3))).astype(np.float32)
+
+
 def main():
+    law = sys.argv[1] if len(sys.argv) > 1 else 'leader'
+    if law not in LAWS:
+        raise SystemExit(f"unknown law '{law}': choose from {', '.join(LAWS)}")
     if not glfw.init():
         raise RuntimeError("Failed to initialize GLFW")
     if glfw.get_monitors():
@@ -269,6 +296,7 @@ def main():
 
     # Particle buffers (colour = first 3 prefs mapped to RGB; prefs never change)
     pos, prefs = sim.init()
+    angle, kicks = forces.start_angles(sim.N), np.random.default_rng(0)
     stats = MoveStats(pos)
     colors = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
     vbo_pos = ctx.buffer(pos.astype(np.float32).tobytes())
@@ -314,6 +342,7 @@ def main():
     state = dict(running=True, render_every=1, reset=False, pref_view=True,
                  color_move=False, mode=0, rotate=True,
                  rule='highest', mutual=False, solve=False, tau=solve.TAU,
+                 law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
                  panel=True,
                  yaw=np.radians(35), pitch=np.radians(20), drag=None)
 
@@ -342,6 +371,11 @@ def main():
             stats.window = max(10, stats.window // 2)
         elif key == glfw.KEY_RIGHT_BRACKET:
             stats.window = min(20000, stats.window * 2)
+        elif key == glfw.KEY_F:
+            laws = list(LAWS)
+            state['law'] = laws[(laws.index(state['law']) + 1) % len(laws)]
+        elif key == glfw.KEY_J:
+            state['jiggle'] = next((j for j in JIGGLES if j > state['jiggle'] + 1e-6), 0.0)
         elif key == glfw.KEY_L:
             rules = solve.RULES
             state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
@@ -382,6 +416,30 @@ def main():
     glfw.set_cursor_pos_callback(window, on_cursor)
     panel = Panel(window)          # after the callbacks: it passes events on
 
+    def draw_leader_options():
+        panel.heading('Rule  [L]')
+        state['rule'] = panel.choice(
+            {'highest': 'Highest value leads', 'bestworst': 'Best and worst match',
+             'softmax': 'Softmax (smooth highest value)'},
+            state['rule'],
+            {'highest': 'The original: in each preference, respond to the neighbour\n'
+                        'with the highest value (toward it if signs match, else away)',
+             'bestworst': 'In each preference, move toward the best match and\n'
+                          'away from the worst match',
+             'softmax': 'In each preference every neighbour leads a little, the\n'
+                        'highest values most. Tau sets how sharp that is'})
+        state['tau'] = panel.slider_float(
+            'Tau  [ , / . ]', state['tau'], *TAU_RANGE,
+            'Softmax rule only. Small: close to one leader, the original rule.\n'
+            'Large: a blend of all 21 neighbours', log=True)
+        state['mutual'] = panel.checkbox(
+            'Mutual pulls  [B]', state['mutual'],
+            'Both ends of a link move. Off: only the follower moves')
+        state['solve'] = panel.checkbox(
+            'Solved step  [V]', state['solve'],
+            "Move to where the leaders will be, not where they are:\n"
+            'one linear solve per step. Slower')
+
     def draw_panel(status):
         if not state['panel']:
             panel.skip()
@@ -397,28 +455,22 @@ def main():
                 'Steps between drawn frames: higher runs faster.\n'
                 'With the solved step on, about 10 or less stays smooth.', log=True)
 
-            panel.heading('Rule  [L]')
-            state['rule'] = panel.choice(
-                {'highest': 'Highest value leads', 'bestworst': 'Best and worst match',
-                 'softmax': 'Softmax (smooth highest value)'},
-                state['rule'],
-                {'highest': 'The original: in each preference, respond to the neighbour\n'
-                            'with the highest value (toward it if signs match, else away)',
-                 'bestworst': 'In each preference, move toward the best match and\n'
-                              'away from the worst match',
-                 'softmax': 'In each preference every neighbour leads a little, the\n'
-                            'highest values most. Tau sets how sharp that is'})
-            state['tau'] = panel.slider_float(
-                'Tau  [ , / . ]', state['tau'], *TAU_RANGE,
-                'Softmax rule only. Small: close to one leader, the original rule.\n'
-                'Large: a blend of all 21 neighbours', log=True)
-            state['mutual'] = panel.checkbox(
-                'Mutual pulls  [B]', state['mutual'],
-                'Both ends of a link move. Off: only the follower moves')
-            state['solve'] = panel.checkbox(
-                'Solved step  [V]', state['solve'],
-                "Move to where the leaders will be, not where they are:\n"
-                'one linear solve per step. Slower')
+            panel.heading('Law  [F]')
+            state['law'] = panel.choice(LAWS, state['law'], LAW_TIPS)
+            if state['law'] == 'leader':
+                draw_leader_options()
+            else:
+                panel.heading('Force')
+                state['pull'] = panel.slider_float(
+                    'Pull', state['pull'], 0.0005, 0.02,
+                    'How far a force moves a particle each step', log=True)
+                state['room'] = panel.slider_float(
+                    'Room', state['room'], 0.1, 0.8,
+                    'Space each particle keeps, in average spacings')
+                state['jiggle'] = panel.slider_float(
+                    'Jiggle  [J]', state['jiggle'], 0.0, 0.1,
+                    'Random kick each step, like temperature. In the electric law,\n'
+                    'about 0.02 lets clumps trade particles; 0.04 breaks many up')
 
             panel.heading('Right view  [P]')
             state['pref_view'] = panel.choice(
@@ -428,8 +480,9 @@ def main():
             state['rotate'] = panel.checkbox('Auto-rotate  [O]', state['rotate'])
             panel.heading('Left view colours  [C]')
             state['color_move'] = panel.choice(
-                {False: 'Preferences', True: 'Movement'}, state['color_move'],
-                {False: 'Red, green, blue = the three preferences',
+                {False: 'Direction' if state['law'] == 'magnet' else 'Preferences',
+                 True: 'Movement'}, state['color_move'],
+                {False: 'Red, green, blue = the three preferences\n(magnets: where each one points)',
                  True: 'Purple = low, yellow = high, by the measure below'})
 
             panel.heading('Movement measure  [M]')
@@ -453,11 +506,13 @@ def main():
     t_window, steps_window = time.perf_counter(), 0
     t_last = time.perf_counter()
     lo = hi = 0.0
+    shown_angle = False
 
     while not glfw.window_should_close(window):
         glfw.poll_events()
         if state['reset']:
             pos, _ = sim.init()
+            angle, kicks = forces.start_angles(sim.N), np.random.default_rng(0)
             stats.reset(pos)
             vbo_pos.write(pos.astype(np.float32).tobytes())
             step_count, state['reset'] = 0, False
@@ -471,7 +526,11 @@ def main():
         variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau')}
         if state['running']:
             for _ in range(state['render_every']):
-                new_pos = solve.step(pos, prefs, **variant)
+                if state['law'] == 'leader':
+                    new_pos = solve.step(pos, prefs, **variant)
+                else:
+                    new_pos, angle = forces.step(pos, prefs, angle, state['law'], state['pull'],
+                                                 state['room'], state['jiggle'], kicks)
                 stats.update(pos, new_pos)
                 pos = new_pos
                 step_count += 1
@@ -484,6 +543,11 @@ def main():
                 ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
                 vao_splat.render(moderngl.POINTS)
                 trail, trail2 = trail2, trail
+
+        magnets = state['law'] == 'magnet'
+        if magnets or shown_angle:             # colour = direction, or back again
+            vbo_col.write((angle_colors(angle) if magnets else colors).tobytes())
+            shown_angle = magnets
 
         mode = MODES[state['mode']]
         if state['pref_view'] or state['color_move']:
@@ -534,7 +598,9 @@ def main():
             sps = max(0, step_count - steps_window) / (now - t_window)
             frames, t_window, steps_window = 0, now, step_count
         status = "running" if state['running'] else "paused"
-        title = (f"sim_minimal [{status}]  {solve.describe(**variant)}  step {step_count}  "
+        rule = (solve.describe(**variant) if state['law'] == 'leader' else
+                f"{LAWS[state['law']]}, jiggle {state['jiggle']:.3g}")
+        title = (f"sim_minimal [{status}]  {rule}  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")
         if state['pref_view'] or state['color_move']:
