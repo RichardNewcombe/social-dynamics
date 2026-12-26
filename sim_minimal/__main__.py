@@ -7,6 +7,7 @@ vector, coloured by how much it moves (see movestats.py).
     python -m sim_minimal              # the original law
     python -m sim_minimal electric     # or gravity, magnet, bonds (forces.py)
     python -m sim_minimal slots        # bonds that fill up (slots.py)
+    python -m sim_minimal gravity 20000     # any number of particles
 
 Every option is in the clickable panel at the top left (hover for what it
 does; drag its title to move it). The same options as keys:
@@ -23,6 +24,8 @@ does; drag its title to move it). The same options as keys:
   [ / ]       movement window W (halve / double, in steps)
   F           law: follow the leader -> electric -> gravity -> magnet -> bonds
               -> slots
+  X           particles: 2,000 <-> 20,000 (starts again). Same spacing-to-size
+              ratios, so 20,000 is a larger piece of the same world
   J           jiggle: off -> 0.01 -> 0.02 -> 0.04 (not for follow the leader)
               L, B, V and tau below belong to follow the leader only
   L           rule: highest value leads -> best / worst match -> softmax
@@ -48,7 +51,8 @@ from .panel import Panel, COLUMN
 from .window import glfw
 
 TRAIL_DECAY = 0.98
-POINT_SIZE = 3.0
+POINT_SIZE = 3.0              # at sim.N particles; smaller when there are more
+COUNTS = sim.N, 10 * sim.N
 PREF_POINT_SIZE = 6.0
 TAU_RANGE = 0.005, 2.0
 VIEWS = 'trails', 'closeup', 'prefs'
@@ -76,13 +80,14 @@ POINT_VERT = '''
 #version 410 core
 in vec2 in_pos;
 in vec3 in_color;
+uniform float size;
 out vec3 v_color;
 void main() {
     gl_Position = vec4(in_pos * 2.0 - 1.0, 0.0, 1.0);
-    gl_PointSize = %.1f;
+    gl_PointSize = size;
     v_color = in_color;
 }
-''' % POINT_SIZE
+'''
 
 DOT_FRAG = '''
 #version 410 core
@@ -370,6 +375,10 @@ def main():
     law = sys.argv[1] if len(sys.argv) > 1 else 'leader'
     if law not in LAWS:
         raise SystemExit(f"unknown law '{law}': choose from {', '.join(LAWS)}")
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else sim.N
+    if not 200 <= n <= 100000:
+        raise SystemExit('particles: choose from 200 to 100000')
+    most = max(n, *COUNTS)         # the buffers have room for this many
     if not glfw.init():
         raise RuntimeError("Failed to initialize GLFW")
     if glfw.get_monitors():
@@ -392,17 +401,23 @@ def main():
     ctx = moderngl.create_context(require=410)
 
     # Particle buffers (colour = first 3 prefs mapped to RGB; prefs never change)
-    pos, prefs = sim.init()
-    angle, kicks = forces.start_angles(sim.N), np.random.default_rng(0)
-    bonded = slots.Slots(prefs)
-    stats = MoveStats(pos)
-    colors = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
-    vbo_pos = ctx.buffer(pos.astype(np.float32).tobytes())
-    vbo_col = ctx.buffer(colors.tobytes())
-    vbo_move = ctx.buffer(reserve=sim.N * 3 * 4)        # movement colours
-    vbo_pref = ctx.buffer(prefs[:, :3].astype(np.float32).tobytes())
+    def begin(n):
+        pos, prefs = sim.init(n=n)
+        vbo_pos.write(pos.astype(np.float32).tobytes())
+        colors = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
+        vbo_col.write(colors.tobytes())
+        vbo_pref.write(prefs[:, :3].astype(np.float32).tobytes())
+        dots['size'].value = splat['size'].value = max(1.5, POINT_SIZE * np.sqrt(sim.N / n))
+        return (pos, prefs, colors, forces.start_angles(n), np.random.default_rng(0),
+                slots.Slots(prefs), 1 / np.sqrt(n))
+
+    middle = lambda pos: int(((pos - 0.5) ** 2).sum(1).argmin())
+    vbo_pos = ctx.buffer(reserve=most * 2 * 4)
+    vbo_col, vbo_move, vbo_pref = (ctx.buffer(reserve=most * 3 * 4) for _ in range(3))
     dots = ctx.program(vertex_shader=POINT_VERT, fragment_shader=DOT_FRAG)
     splat = ctx.program(vertex_shader=POINT_VERT, fragment_shader=SPLAT_FRAG)
+    pos, prefs, colors, angle, kicks, bonded, spacing = begin(n)
+    stats = MoveStats(pos)
     vao_dots = ctx.vertex_array(dots, [(vbo_pos, '2f', 'in_pos'), (vbo_col, '3f', 'in_color')])
     vao_dots_move = ctx.vertex_array(dots, [(vbo_pos, '2f', 'in_pos'), (vbo_move, '3f', 'in_color')])
     vao_splat = ctx.vertex_array(splat, [(vbo_pos, '2f', 'in_pos'), (vbo_col, '3f', 'in_color')])
@@ -417,14 +432,14 @@ def main():
     prog_close = ctx.program(vertex_shader=CLOSE_VERT, fragment_shader=DOT_FRAG)
     prog_dots = ctx.program(vertex_shader=OVERLAY_VERT, fragment_shader=DOT_FRAG)
     prog_lines = ctx.program(vertex_shader=OVERLAY_VERT, fragment_shader=LINE_FRAG)
-    vbo_seen = ctx.buffer(reserve=sim.N * 4)
-    vbo_over = ctx.buffer(reserve=(4 * 200 + 4 * sim.N) * 5 * 4)
+    vbo_seen = ctx.buffer(reserve=most * 4)
+    vbo_over = ctx.buffer(reserve=(4 * 200 + 4 * most) * 5 * 4)
     vao_close, vao_close_move = (ctx.vertex_array(prog_close, [
         (vbo_pos, '2f', 'in_pos'), (c, '3f', 'in_color'), (vbo_seen, '1f', 'in_seen')])
         for c in (vbo_col, vbo_move))
     vao_lines, vao_marks = (ctx.vertex_array(p, [(vbo_over, '2f 3f', 'in_pos', 'in_color')])
                             for p in (prog_lines, prog_dots))
-    vbo_bonds = ctx.buffer(reserve=sim.N * slots.MOST * 2 * 5 * 4)
+    vbo_bonds = ctx.buffer(reserve=most * slots.MOST * 2 * 5 * 4)
     vao_bonds = ctx.vertex_array(prog_lines, [(vbo_bonds, '2f 3f', 'in_pos', 'in_color')])
     label_tex, labels, cell_w, cell_h = make_labels(ctx, int(15 * retina))
     prog_label = ctx.program(vertex_shader=LABEL_VERT, fragment_shader=LABEL_FRAG)
@@ -454,7 +469,7 @@ def main():
                  rule='highest', mutual=False, solve=False, tau=solve.TAU,
                  n_nbr=sim.N_NBR, within=solve.NO_LIMIT, reach=forces.REACH,
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
-                 near=True, picked=int(((pos - 0.5) ** 2).sum(1).argmin()), zoom=None,
+                 near=True, picked=middle(pos), zoom=None, n=n,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
                  ones=slots.ONES, second=slots.SECOND, limit=True, weak=slots.WEAK,
                  weak_reach=slots.WEAK_REACH, slot_jiggle=slots.JIGGLE, tint='group',
@@ -496,6 +511,8 @@ def main():
         elif key == glfw.KEY_F:
             laws = list(LAWS)
             state['law'] = laws[(laws.index(state['law']) + 1) % len(laws)]
+        elif key == glfw.KEY_X:
+            state['n'] = COUNTS[0] if state['n'] == COUNTS[1] else COUNTS[1]
         elif key == glfw.KEY_J:
             name = 'slot_jiggle' if state['law'] == 'slots' else 'jiggle'
             state[name] = next((j for j in JIGGLES if j > state[name] + 1e-6), 0.0)
@@ -662,6 +679,11 @@ def main():
                 'Steps between drawn frames: higher runs faster.\n'
                 'With the solved step on, about 10 or less stays smooth.', log=True)
 
+            panel.heading('Particles  [X]')
+            counts = {c: f'{c:,}' for c in sorted({*COUNTS, n})}
+            state['n'] = panel.choice(counts, state['n'], {
+                COUNTS[1]: 'Starts again. Lengths are in particle spacings, so this is a\n'
+                           'larger piece of the same world, drawn smaller'})
             panel.heading('Law  [F]')
             state['law'] = panel.choice(LAWS, state['law'], LAW_TIPS)
             if state['law'] == 'leader':
@@ -726,16 +748,16 @@ def main():
     t_last = time.perf_counter()
     lo = hi = 0.0
     recoloured = False
-    spacing = 1 / np.sqrt(sim.N)
 
     while not glfw.window_should_close(window):
         glfw.poll_events()
-        if state['reset']:
-            pos, _ = sim.init()
-            angle, kicks = forces.start_angles(sim.N), np.random.default_rng(0)
-            bonded = slots.Slots(prefs)
+        if state['reset'] or state['n'] != len(pos):
+            if state['n'] != len(pos):
+                state['picked'], state['zoom'] = None, None
+            pos, prefs, colors, angle, kicks, bonded, spacing = begin(state['n'])
+            if state['picked'] is None:
+                state['picked'] = middle(pos)
             stats.reset(pos)
-            vbo_pos.write(pos.astype(np.float32).tobytes())
             step_count, state['reset'] = 0, False
             for _, fbo in (trail, trail2):
                 fbo.use()
@@ -744,6 +766,7 @@ def main():
         # Every step updates the movement stats and the trail image (decay
         # into trail2, splat on top, swap); only presenting to the screen is
         # skipped for render_every > 1, so it all looks the same at any speed.
+        h = sim.STEP_SIZE * np.sqrt(sim.N / len(pos)) if len(pos) != sim.N else sim.STEP_SIZE
         variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
         who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds' else ('reach',))}
         slotted = state['law'] == 'slots'
@@ -753,7 +776,7 @@ def main():
         if state['running']:
             for _ in range(state['render_every']):
                 if state['law'] == 'leader':
-                    new_pos = solve.step(pos, prefs, **variant)
+                    new_pos = solve.step(pos, prefs, h=h, **variant)
                 elif slotted:
                     new_pos = bonded.step(pos, jiggle=state['slot_jiggle'], rng=kicks, **fades)
                 else:
@@ -769,7 +792,7 @@ def main():
                 quad['mode'] = 0
                 vao_quad.render(moderngl.TRIANGLE_STRIP)
                 ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE
-                vao_splat.render(moderngl.POINTS)
+                vao_splat.render(moderngl.POINTS, vertices=len(pos))
                 trail, trail2 = trail2, trail
 
         magnets = state['law'] == 'magnet'
@@ -799,13 +822,13 @@ def main():
         if state['near'] or state['view'] == 'closeup':
             i = state['picked']
             seen = bonded.look(pos, i, **fades) if slotted else look(
-                pos, prefs, angle, i, state['law'],
+                pos, prefs, angle, i, state['law'], h=h,
                 **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
                                          'room', 'reach', 'bond_reach', 'n_far')})
             seen_now.append(seen)
             verts, n_lines, n_marks = overlay(seen, shown, i, spacing)
             vbo_over.write(verts.tobytes())
-            flags = np.zeros(sim.N, 'f4')
+            flags = np.zeros(len(pos), 'f4')
             flags[seen['ids']] = flags[i] = 1
             vbo_seen.write(flags.tobytes())
             zoom = 0.85 / (max(seen['circles'][-1], 2 * forces.ROOM) * spacing)
@@ -831,7 +854,7 @@ def main():
         ctx.clear(0, 0, 0)
         ctx.viewport = (panel_w, 0, view_w, fb_h)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
-        (vao_dots_move if state['color_move'] else vao_dots).render(moderngl.POINTS)
+        (vao_dots_move if state['color_move'] else vao_dots).render(moderngl.POINTS, vertices=len(pos))
         if slotted:
             draw_bonds(bond_lines(pos, bonded), (-1.0, -1.0), 2.0)
         if state['near']:
@@ -849,7 +872,7 @@ def main():
             prog_line['mvp'].write(mvp)
             ctx.enable(moderngl.DEPTH_TEST)
             vao_axes.render(moderngl.LINES)
-            vao_pref.render(moderngl.POINTS)
+            vao_pref.render(moderngl.POINTS, vertices=len(pos))
             ctx.disable(moderngl.DEPTH_TEST)
             vbo_label.write(label_quads(labels, np.frombuffer(mvp, 'f4').reshape(4, 4),
                                         cell_w, cell_h, view_w, fb_h).tobytes())
@@ -865,7 +888,7 @@ def main():
             prog_close['centre'].value = tuple(pos[i] % 1.0)
             prog_close['zoom'].value, prog_close['size'].value = state['zoom'], size
             draw_overlay((0.0, 0.0), state['zoom'], 0.4 * size)
-            (vao_close_move if state['color_move'] else vao_close).render(moderngl.POINTS)
+            (vao_close_move if state['color_move'] else vao_close).render(moderngl.POINTS, vertices=len(pos))
             if slotted:
                 draw_bonds(bond_lines(pos, bonded, pos[i] % 1.0), (0.0, 0.0), state['zoom'])
             vao_marks.render(moderngl.POINTS, vertices=1, first=n_lines + n_marks - 1)
@@ -888,7 +911,7 @@ def main():
         status = "running" if state['running'] else "paused"
         rule = (solve.describe(**variant) if state['law'] == 'leader' else
                 f"{LAWS[state['law']]}, jiggle {state['slot_jiggle' if slotted else 'jiggle']:.3g}")
-        title = (f"sim_minimal [{status}]  {rule}  step {step_count}  "
+        title = (f"sim_minimal [{status}]  {rule}  {len(pos):,} particles  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")
         if state['view'] == 'prefs' or state['color_move']:

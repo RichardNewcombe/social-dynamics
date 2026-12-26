@@ -28,6 +28,22 @@ def direct(pos, p, law, pull, room):
     return ((f / dist)[:, :, None] * r).sum(axis=1)
 
 
+def plain_step(pos, p, angle, law, room):
+    """One whole step written out plainly, given the moves the law asks for."""
+    d = 1 / np.sqrt(len(pos))
+    move, turn = forces.moves(pos, p, angle, law, room=room)
+    size = np.linalg.norm(move, axis=1, keepdims=True)
+    pos = pos + move * np.minimum(1, forces.MAX_MOVE / np.maximum(size, 1e-12)) * d
+    for _ in range(forces.PASSES):
+        r = pos[None] - pos[:, None]
+        r = (r - np.round(r)) / d
+        dist = np.linalg.norm(r, axis=2)
+        np.fill_diagonal(dist, np.inf)
+        f = 0.3 * np.maximum(room - dist, 0) / dist
+        pos = pos - (f[:, :, None] * r).sum(axis=1) * d
+    return pos, angle + np.clip(turn, -0.3, 0.3)
+
+
 def clumps(pos, link=0.5):
     """Label of the touching clump each particle is in."""
     n = len(pos)
@@ -69,6 +85,17 @@ def main():
     for law in ('electric', 'gravity', 'magnet'):
         total = np.abs(forces.moves(pos, p, angle, law)[0].sum(axis=0)).max()
         check(f'{law}: pulls are mutual', total < 1e-9, f'(sum {total:.0e})')
+
+    crush = pos.copy()
+    crush[:300] = 0.5 + (crush[:300] - 0.5) * 0.05      # many more near ones than usual
+    for law in forces.LAWS:
+        worst = 0.0
+        for x in (pos, crush):
+            for room in (0.2, forces.ROOM, 0.8):
+                (a, b), (c, e) = forces.step(x, p, angle, law, room=room), plain_step(x, p, angle, law, room)
+                worst = max(worst, np.abs(a - c - np.round(a - c)).max(), np.abs(b - e).max())
+        check(f'{law}: a step equals one written out, also when crushed', worst < 1e-10,
+              f'(max diff {worst:.0e})')
 
     # Two magnets, one spacing apart along x
     two, one = np.array([[0.4, 0.5], [0.4 + 1 / np.sqrt(2) / 5, 0.5]]), np.ones((2, 3))

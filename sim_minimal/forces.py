@@ -28,6 +28,8 @@ PULL = 0.004         # step per unit of force
 ROOM = 0.35
 REACH = 8.0          # at most 20, so that nobody is met twice round the edge
 PASSES = 6           # rounds of separating overlapping particles, every step
+BLOCKS, MANY = 48, 8000    # parts shared out to threads; particles that make it worth it
+MOST_NEAR = 24       # places in the list of near ones (it is remade longer if needed)
 MAX_MOVE = 0.08      # most a particle moves in one step
 MAGNET = 0.03        # magnet strength, on the scale of the electric force
 BOND_REACH, BOND_PULL, ALIKE, N_FAR = 0.6, 0.15, 0.6, 21   # law 'bonds'
@@ -38,52 +40,219 @@ def start_angles(n, seed=0):
     return np.random.default_rng(seed).uniform(0, 2 * np.pi, n)
 
 
+@njit(fastmath=True, inline='always')
+def _feel_values(x, y, v, xi, yi, vi, room2, reach2):
+    """Sum over particles x, y of match / (max(r, room)^2 r) * (dx, dy). No
+    branches, so the processor handles several particles at a time."""
+    ax = ay = 0.0
+    v0, v1, v2 = v[0], v[1], v[2]
+    p0, p1, p2 = vi
+    for s in range(len(x)):
+        dx, dy = x[s] - xi, y[s] - yi
+        dx -= np.round(dx)
+        dy -= np.round(dy)
+        r2 = dx * dx + dy * dy
+        f = (p0 * v0[s] + p1 * v1[s] + p2 * v2[s]) / (max(r2, room2) * np.sqrt(r2 + 1e-24))
+        f = f if r2 <= reach2 else 0.0
+        ax += f * dx
+        ay += f * dy
+    return ax, ay
+
+
+@njit(fastmath=True, inline='always')
+def _feel_magnets(x, y, v, xi, yi, vi, room2, reach2):
+    """The same for magnets, v = (cos, sin, strength); also the torque."""
+    ax = ay = turn = 0.0
+    v0, v1, v2 = v[0], v[1], v[2]
+    ci, si, wi = vi
+    for s in range(len(x)):
+        dx, dy = x[s] - xi, y[s] - yi
+        dx -= np.round(dx)
+        dy -= np.round(dy)
+        r2 = dx * dx + dy * dy
+        near2 = max(r2, room2)
+        w = wi * v2[s] / near2
+        w = w if 0 < r2 <= reach2 else 0.0
+        back = 1 / np.sqrt(r2 + 1e-24)
+        ux, uy, cj, sj = dx * back, dy * back, v0[s], v1[s]     # u towards j
+        ai, aj = ci * ux + si * uy, cj * ux + sj * uy
+        along = ci * cj + si * sj - 5 * ai * aj
+        f = -3 * w / near2
+        ax += f * (aj * ci + ai * cj + along * ux)
+        ay += f * (aj * si + ai * sj + along * uy)
+        fx, fy = 3 * aj * ux - cj, 3 * aj * uy - sj             # j's field here
+        turn += w / np.sqrt(near2) * (ci * fy - si * fx)
+    return ax, ay, turn
+
+
 @njit(parallel=True, cache=True)
-def _pairs(q, p, angle, law, pull, room, reach, d, start, order, g):
-    """Moves (in spacings) and turns from all pairs closer than reach."""
-    n, dims = p.shape
+def _pairs(x, y, v, magnets, room, reach, start, g, touch):
+    """For particles sorted by grid cell: move and turn from everyone closer
+    than reach, up to a constant, and a list of who is closer than touch
+    (count per particle, ids). Lengths are fractions of the square."""
+    n = len(x)
     move, turn = np.zeros((n, 2)), np.zeros(n)
-    cos, sin = np.cos(angle), np.sin(angle)
-    rings = min(int(np.ceil(reach * d * g)), (g - 1) // 2)
-    for i in prange(n):
-        ci, si = cos[i], sin[i]
-        cx, cy = int(q[i, 0] * g), int(q[i, 1] * g)
-        mx = my = torque = 0.0
-        for oy in range(-rings, rings + 1):
-            for ox in range(-rings, rings + 1):
-                c = ((cy + oy) % g) * g + (cx + ox) % g
-                for s in range(start[c], start[c + 1]):
-                    j = order[s]
-                    if j == i:
+    count, near = np.zeros(n, np.int64), np.empty((n, MOST_NEAR), np.int32)
+    w = 1 / g
+    rings = min(int(np.ceil(reach * g)), (g - 1) // 2)
+    close = min(int(np.ceil(touch * g)), (g - 1) // 2)
+    for cy in prange(g):
+        for cx in range(g):
+            mine = range(start[cy * g + cx], start[cy * g + cx + 1])
+            if len(mine) == 0:
+                continue
+            for oy in range(-rings, rings + 1):
+                gap = max(0, abs(oy) - 1) * w
+                if gap > reach:
+                    continue
+                wide = min(rings, int(np.sqrt(reach * reach - gap * gap) * g) + 1)
+                row = ((cy + oy) % g) * g
+                for side in (-g, 0, g):          # the row, cut where it wraps round
+                    lo, hi = max(cx - wide - side, 0), min(cx + wide - side, g - 1)
+                    if lo > hi:
                         continue
-                    dx, dy = q[j, 0] - q[i, 0], q[j, 1] - q[i, 1]
-                    dx -= np.round(dx)
-                    dy -= np.round(dy)
-                    r = np.sqrt(dx * dx + dy * dy) / d
-                    if r > reach:
-                        continue
-                    r = max(r, 1e-6)
-                    ux, uy = dx / d / r, dy / d / r        # towards j
-                    near = max(r, room, 0.1)               # no blow-up when touching
-                    if law < 2:
-                        same = 0.0
-                        for k in range(dims):
-                            same += p[i, k] * p[j, k]
-                        f = pull * (same if law == 1 else -same) / near ** 2
-                        mx += f * ux
-                        my += f * uy
-                    else:
-                        cj, sj = cos[j], sin[j]
-                        w = pull * MAGNET * (0.5 + 0.5 * abs(p[i, 0])) * (0.5 + 0.5 * abs(p[j, 0]))
-                        ai, aj = ci * ux + si * uy, cj * ux + sj * uy
-                        f = -3 * w / near ** 4
-                        along = ci * cj + si * sj - 5 * ai * aj
-                        mx += f * (aj * ci + ai * cj + along * ux)
-                        my += f * (aj * si + ai * sj + along * uy)
-                        fx, fy = 3 * aj * ux - cj, 3 * aj * uy - sj    # j's field here
-                        torque += 20 * w / near ** 3 * (ci * fy - si * fx)
-        move[i, 0], move[i, 1], turn[i] = mx, my, torque
-    return move, turn
+                    a, b = start[row + lo], start[row + hi + 1]
+                    for i in mine:
+                        vi = v[0, i], v[1, i], v[2, i]
+                        if magnets:
+                            fx, fy, t = _feel_magnets(x[a:b], y[a:b], v[:, a:b], x[i], y[i], vi,
+                                                      room * room, reach * reach)
+                            turn[i] += t
+                        else:
+                            fx, fy = _feel_values(x[a:b], y[a:b], v[:, a:b], x[i], y[i], vi,
+                                                  room * room, reach * reach)
+                        move[i, 0] += fx
+                        move[i, 1] += fy
+            for i in mine:
+                count[i] = _list_near(i, cx, cy, x, y, start, g, close, touch, near[i])
+    return move, turn, count, near
+
+
+@njit(inline='always')
+def _list_near(i, cx, cy, x, y, start, g, close, touch, near):
+    """Fill near with the particles closer than touch to i; returns how many."""
+    c = 0
+    for oy in range(-close, close + 1):
+        for ox in range(-close, close + 1):
+            cell = ((cy + oy) % g) * g + (cx + ox) % g
+            for j in range(start[cell], start[cell + 1]):
+                dx, dy = x[j] - x[i], y[j] - y[i]
+                dx -= np.round(dx)
+                dy -= np.round(dy)
+                if j != i and dx * dx + dy * dy < touch * touch:
+                    if c < len(near):
+                        near[c] = j
+                    c += 1
+    return c
+
+
+@njit(parallel=True, cache=True)
+def _lists(x, y, start, g, touch, most):
+    n = len(x)
+    count, near = np.zeros(n, np.int64), np.zeros((n, most), np.int32)
+    close = min(int(np.ceil(touch * g)), (g - 1) // 2)
+    for cy in prange(g):
+        for cx in range(g):
+            for i in range(start[cy * g + cx], start[cy * g + cx + 1]):
+                count[i] = _list_near(i, cx, cy, x, y, start, g, close, touch, near[i])
+    return count, near
+
+
+@njit(inline='always')
+def _shift(i, x, y, count, near, room):
+    """How far i is pushed by the particles overlapping it (half each, a little
+    less as one particle can overlap several)."""
+    ax = ay = 0.0
+    for s in range(count[i]):
+        j = near[i, s]
+        dx, dy = x[j] - x[i], y[j] - y[i]
+        dx -= np.round(dx)
+        dy -= np.round(dy)
+        r2 = dx * dx + dy * dy
+        if r2 < room * room:
+            r = np.sqrt(r2)
+            if r < 1e-9:                         # same spot: part them along x
+                ax -= 0.3 * room * (1.0 if i < j else -1.0)
+            else:
+                f = 0.3 * (room - r) / r
+                ax -= f * dx
+                ay -= f * dy
+    return ax, ay
+
+
+@njit(inline='always')
+def _round(b, x, y, nx, ny, sx, sy, count, near, room):
+    """One round for block b. Returns the farthest anyone in it already is from
+    where the list was made (sx, sy), squared."""
+    n, far = len(x), 0.0
+    for i in range(b * n // BLOCKS, (b + 1) * n // BLOCKS):
+        gx, gy = x[i] - sx[i], y[i] - sy[i]
+        far = max(far, gx * gx + gy * gy)
+        ax, ay = _shift(i, x, y, count, near, room)
+        nx[i], ny[i] = x[i] + ax, y[i] + ay
+    return far
+
+
+# Both do rounds in place until PASSES are done, or until someone is farther
+# than spare from where the list was made, and return how many are done.
+# Starting threads costs more than a small round, hence the plain one.
+@njit(cache=True)
+def _rounds_plain(x, y, sx, sy, count, near, room, spare, done):
+    nx, ny = np.empty_like(x), np.empty_like(y)
+    while done < PASSES:
+        far = 0.0
+        for b in range(BLOCKS):
+            far = max(far, _round(b, x, y, nx, ny, sx, sy, count, near, room))
+        if far > spare * spare:
+            break
+        x[:], y[:] = nx, ny
+        done += 1
+    return done
+
+
+@njit(parallel=True, cache=True)
+def _rounds_threaded(x, y, sx, sy, count, near, room, spare, done):
+    nx, ny, far = np.empty_like(x), np.empty_like(y), np.empty(BLOCKS)
+    while done < PASSES:
+        for b in prange(BLOCKS):
+            far[b] = _round(b, x, y, nx, ny, sx, sy, count, near, room)
+        if far.max() > spare * spare:
+            break
+        for b in range(len(x)):
+            x[b], y[b] = nx[b], ny[b]
+        done += 1
+    return done
+
+
+def _push_apart(x, y, room, listed=None):
+    """Push overlapping particles apart, in place: PASSES rounds. listed: a
+    list of near ones made earlier, as (x, y, count, near, touch)."""
+    n, done = len(x), 0
+    rounds = _rounds_threaded if n > MANY else _rounds_plain
+    while True:
+        if listed is not None:
+            sx, sy, count, near, touch = listed
+            if count.max(initial=0) <= near.shape[1]:
+                done = rounds(x, y, sx, sy, count, near, room, (touch - room) / 2, done)
+        if done == PASSES:
+            return
+        # (Re)make the list where they are now, with room for the fullest spot
+        q = np.stack([x, y], 1) % 1.0
+        q[q >= 1.0] = 0.0
+        touch = room + 0.35 / np.sqrt(n)
+        g = min(max(3, int(1 / touch)), max(3, int(np.sqrt(n))))
+        start, order = _build_grid(q, g)
+        sq, most = np.ascontiguousarray(q[order].T), MOST_NEAR
+        while True:
+            count, ids = _lists(sq[0], sq[1], start, g, touch, most)
+            if count.max(initial=0) <= most:
+                break
+            most = int(count.max())
+        near = np.empty_like(ids)                # back from grid order to ours
+        near[order] = order[ids]
+        back = np.empty_like(count)
+        back[order] = count
+        listed = x.copy(), y.copy(), back, near, touch
 
 
 @njit(parallel=True, cache=True)
@@ -129,66 +298,83 @@ def _bonds(q, p, pull, room, bond_reach, n_far, d, start, order, g):
     return move
 
 
-@njit(parallel=True, cache=True)
-def _separate(q, room, start, order, g):
-    """Push every overlapping pair apart, half each (a little less, as one
-    particle can overlap several)."""
-    n = q.shape[0]
-    out = q.copy()
-    rings = min(int(np.ceil(room * g)), (g - 1) // 2)
-    for i in prange(n):
-        cx, cy = int(q[i, 0] * g), int(q[i, 1] * g)
-        for oy in range(-rings, rings + 1):
-            for ox in range(-rings, rings + 1):
-                c = ((cy + oy) % g) * g + (cx + ox) % g
-                for s in range(start[c], start[c + 1]):
-                    j = order[s]
-                    dx, dy = q[j, 0] - q[i, 0], q[j, 1] - q[i, 1]
-                    dx -= np.round(dx)
-                    dy -= np.round(dy)
-                    r = np.sqrt(dx * dx + dy * dy)
-                    if j != i and r < room:
-                        if r < 1e-9:            # same spot: part them along x
-                            dx, dy, r = (1.0 if i < j else -1.0), 0.0, 1.0
-                            f = 0.3 * room
-                        else:
-                            f = 0.3 * (room - r)
-                        out[i, 0] -= f * dx / r
-                        out[i, 1] -= f * dy / r
-    return out
-
-
 def separate(pos, room):
-    g = max(3, int(np.sqrt(len(pos))))
-    for _ in range(PASSES):
-        q = pos % 1.0
-        q[q >= 1.0] = 0.0
-        pos = _separate(q, room / np.sqrt(len(pos)), *_build_grid(q, g), g)
-    return pos % 1.0
+    """Push every overlapping pair apart: PASSES rounds. Room in spacings."""
+    x, y = pos.T.copy()
+    _push_apart(x, y, room / np.sqrt(len(pos)))
+    return np.stack([x, y], 1) % 1.0
+
+
+def _wrapped(pos):
+    q = pos % 1.0
+    q[q >= 1.0] = 0.0
+    return q
+
+
+def _felt(q, prefs, angle, law, pull, room, reach):
+    """Moves (in spacings) and turns under the electric, gravity or magnet law,
+    for particles sorted by grid cell. Returns the order, positions, moves,
+    turns and the list of near ones for _push_apart."""
+    n = len(q)
+    d = 1 / np.sqrt(n)
+    g = max(3, int(np.sqrt(n)))                  # cells one spacing wide
+    start, order = _build_grid(q, g)
+    x, y = np.ascontiguousarray(q[order].T)
+    p = prefs[order].astype(np.float64).T
+    near, touch = max(room, 0.1) * d, (room + 0.35) * d       # no blow-up when touching
+    args = near, reach * d, start, g, touch
+    if law == 'magnet':
+        a = angle[order]
+        v = np.stack([np.cos(a), np.sin(a), 0.5 + 0.5 * np.abs(p[0])])
+        move, turn, count, ids = _pairs(x, y, v, True, *args)
+        w = pull * MAGNET
+        move, turn = move * (w * d ** 4), turn * (20 * w * d ** 3)
+    else:
+        move = 0.0
+        for k in range(0, len(p), 3):            # three preferences at a time
+            v = np.zeros((3, n))
+            v[:len(p[k:k + 3])] = p[k:k + 3]
+            part, turn, count, ids = _pairs(x, y, v, False, *args)
+            move = move + part * ((pull if law == 'gravity' else -pull) * d ** 2)
+    return order, x, y, move, turn, (x, y, count, ids, touch)
 
 
 def moves(pos, prefs, angle, law, pull=PULL, room=ROOM, reach=REACH,
           bond_reach=BOND_REACH, n_far=N_FAR):
     """What the law asks of each particle: (move in spacings, turn)."""
-    n = len(pos)
-    d = 1 / np.sqrt(n)
-    q = pos % 1.0
-    q[q >= 1.0] = 0.0
-    p = prefs.astype(np.float64)
+    n, q = len(pos), _wrapped(pos)
     if law == 'bonds':
         g = max(1, int(np.sqrt(n / 5)))
-        return _bonds(q, p, pull, room, bond_reach, n_far, d, *_build_grid(q, g), g), np.zeros(n)
-    g = max(3, int(np.sqrt(n) / 2))
-    return _pairs(q, p, angle, LAWS.index(law), pull, room, float(reach), d, *_build_grid(q, g), g)
+        return _bonds(q, prefs.astype(np.float64), pull, room, bond_reach, n_far, 1 / np.sqrt(n),
+                      *_build_grid(q, g), g), np.zeros(n)
+    order, _, _, sorted_move, sorted_turn, _ = _felt(q, prefs, angle, law, pull, room, float(reach))
+    move, turn = np.empty((n, 2)), np.empty(n)
+    move[order], turn[order] = sorted_move, sorted_turn
+    return move, turn
 
 
 def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None, **who):
     """Advance one step. Returns (new positions, new magnet directions).
     jiggle: size of the random kick each step, in spacings (needs rng).
     who: reach, or bond_reach and n_far (see moves)."""
-    move, turn = moves(pos, prefs, angle, law, pull, room, **who)
+    n = len(pos)
+    d = 1 / np.sqrt(n)
+    if law == 'bonds':
+        move, turn = moves(pos, prefs, angle, law, pull, room, **who)
+    else:
+        reach = float(who.get('reach', REACH))
+        order, x, y, move, turn, listed = _felt(_wrapped(pos), prefs, angle, law, pull, room, reach)
     size = np.sqrt((move ** 2).sum(axis=1, keepdims=True))
     move *= np.minimum(1.0, MAX_MOVE / np.maximum(size, 1e-12))
-    if jiggle > 0:
-        move += rng.normal(0, jiggle, move.shape)
-    return separate(pos + move / np.sqrt(len(pos)), room), angle + np.clip(turn, -0.3, 0.3)
+    kick = rng.normal(0, jiggle, move.shape) if jiggle > 0 else None
+    turn = np.clip(turn, -0.3, 0.3)
+    if law == 'bonds':
+        return separate(pos + (move if kick is None else move + kick) * d, room), angle + turn
+    if kick is not None:
+        move += kick[order]
+    x, y = x + move[:, 0] * d, y + move[:, 1] * d
+    _push_apart(x, y, room * d, listed)
+    new, new_angle = np.empty((n, 2)), np.empty(n)
+    new[order] = np.stack([x, y], 1) % 1.0
+    new_angle[order] = angle[order] + turn
+    return new, new_angle

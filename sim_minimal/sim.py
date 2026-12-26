@@ -20,11 +20,11 @@ STEP_SIZE = 0.005
 SEED = 42
 
 
-def init(seed=SEED):
-    """Initial positions (N, 2) float64 and preferences (N, K) float32."""
+def init(seed=SEED, n=N):
+    """Initial positions (n, 2) float64 and preferences (n, K) float32."""
     rng = np.random.default_rng(seed)
-    pos = rng.uniform(0, 1, (N, 2))
-    prefs = rng.uniform(-1, 1, (N, K)).astype(np.float32)
+    pos = rng.uniform(0, 1, (n, 2))
+    prefs = rng.uniform(-1, 1, (n, K)).astype(np.float32)
     return pos, prefs
 
 

@@ -14,13 +14,13 @@ from .sim import N_NBR, STEP_SIZE
 
 def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
          within=solve.NO_LIMIT, pull=forces.PULL, room=forces.ROOM, reach=forces.REACH,
-         bond_reach=forces.BOND_REACH, n_far=forces.N_FAR):
+         bond_reach=forces.BOND_REACH, n_far=forces.N_FAR, h=STEP_SIZE):
     """Returns a dict:
         ids      the particles i sees, nearest first
         offsets  where they are, from i
         pulls    the move each one asks of i ((0, 0) if i ignores it)
         circles  radii of the neighbourhood's edges
-    law 'leader' is the original simulation. Mutual pulls and the solved step
+    law 'leader' is the original simulation, with step size h. Mutual pulls and the solved step
     act after this and are not included."""
     n, d = len(pos), 1 / np.sqrt(len(pos))
     p = prefs.astype(np.float64)
@@ -45,7 +45,7 @@ def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
                 w[(p[i, k] * v).argmin()] += (p[i, k] * v).min()
             else:
                 w[v.argmax()] += p[i, k] * v.max()
-        w *= STEP_SIZE / d
+        w *= h / d
     elif law == 'bonds':
         near = order[dist[order] < bond_reach]
         far = order[len(near):len(near) + n_far]

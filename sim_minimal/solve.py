@@ -131,8 +131,8 @@ def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT):
     q[q >= 1.0] = 0.0
     n = len(q)
     n_nbr = min(int(n_nbr), n - 1)
-    g = fast.G
-    if n_nbr != N_NBR:               # as many per cell as fast.G has, and odd,
+    g = fast.cells(n)
+    if n_nbr != N_NBR:               # as many per cell as usual, and odd,
         g = max(3, int(np.sqrt(n / (n_nbr / 4)))) // 2 * 2 - 1   # to reach all round
         g = min(max(g, 3), 101)
     limit = within / np.sqrt(n) if within < NO_LIMIT else np.inf
@@ -205,14 +205,14 @@ def move_solved(pos, lead, w, mutual, h=STEP_SIZE):
 
 
 def step(pos, prefs, rule='highest', mutual=False, solve=False, tau=TAU,
-         n_nbr=N_NBR, within=NO_LIMIT):
+         n_nbr=N_NBR, within=NO_LIMIT, h=STEP_SIZE):
     """Advance one step; returns new positions."""
     if (rule == 'highest' and not mutual and not solve
             and n_nbr == N_NBR and within >= NO_LIMIT):
-        return fast.step(pos, prefs)
+        return fast.step(pos, prefs, h)
     lead, w = links(pos, prefs, rule, tau, n_nbr, within)
     move = move_solved if solve else move_direct
-    return (pos + move(pos, lead, w, mutual)) % 1.0
+    return (pos + move(pos, lead, w, mutual, h)) % 1.0
 
 
 def describe(rule='highest', mutual=False, solve=False, tau=TAU,

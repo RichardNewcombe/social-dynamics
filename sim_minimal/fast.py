@@ -14,6 +14,13 @@ from .sim import N, K, N_NBR, STEP_SIZE
 # Grid with ~N_NBR/4 particles per cell, so the 21 nearest usually sit
 # within 2 rings of cells.
 G = max(1, int(np.sqrt(N / (N_NBR / 4))))
+
+
+def cells(n):
+    """Grid cells per side for n particles: finer when there are more than N."""
+    return G if n <= N else int(np.sqrt(n / (N_NBR / 4)))
+
+
 BLOCK = 16                           # particles per parallel task
 
 
@@ -124,8 +131,10 @@ def _step(pos, q, prefs, start, order, g, n_nbr, k_dims, step_size):
     return new_pos
 
 
-def step(pos, prefs):
-    """Same as sim.step(pos, prefs), much faster."""
+def step(pos, prefs, h=STEP_SIZE):
+    """Same as sim.step(pos, prefs), much faster. h: step size, as a fraction
+    of the square."""
     q = pos % 1.0
-    start, order = _build_grid(q, G)
-    return _step(pos, q, prefs, start, order, G, N_NBR, K, STEP_SIZE)
+    g = cells(len(pos))
+    start, order = _build_grid(q, g)
+    return _step(pos, q, prefs, start, order, g, N_NBR, K, h)
