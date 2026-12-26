@@ -6,6 +6,7 @@ vector, coloured by how much it moves (see movestats.py).
 
     python -m sim_minimal              # the original law
     python -m sim_minimal electric     # or gravity, magnet, bonds (forces.py)
+    python -m sim_minimal slots        # bonds that fill up (slots.py)
 
 Every option is in the clickable panel at the top left (hover for what it
 does; drag its title to move it). The same options as keys:
@@ -21,6 +22,7 @@ does; drag its title to move it). The same options as keys:
   M           movement measure: spread / confinement / speed
   [ / ]       movement window W (halve / double, in steps)
   F           law: follow the leader -> electric -> gravity -> magnet -> bonds
+              -> slots
   J           jiggle: off -> 0.01 -> 0.02 -> 0.04 (not for follow the leader)
               L, B, V and tau below belong to follow the leader only
   L           rule: highest value leads -> best / worst match -> softmax
@@ -39,7 +41,7 @@ import time
 import moderngl
 import numpy as np
 
-from . import forces, sim, solve
+from . import forces, sim, slots, solve
 from .neighbours import look
 from .movestats import MoveStats, MODES, colors_for
 from .panel import Panel, COLUMN
@@ -50,11 +52,13 @@ POINT_SIZE = 3.0
 PREF_POINT_SIZE = 6.0
 TAU_RANGE = 0.005, 2.0
 VIEWS = 'trails', 'closeup', 'prefs'
+TINTS = {'group': 'Group (strong bonds)', 'unit': 'Unit (either bond)',
+         'cluster': 'Cluster (touching)', 'slots': 'Number of slots'}
 TOWARD, AWAY = (0.35, 0.75, 1.0), (1.0, 0.55, 0.15)     # line colours
 JIGGLES = 0.0, 0.01, 0.02, 0.04
 LAWS = {'leader': 'Follow the leader', 'electric': 'Electric: opposites attract',
         'gravity': 'Gravity: like attracts like', 'magnet': 'Magnets that can turn',
-        'bonds': 'Strong near, weak far'}
+        'bonds': 'Strong near, weak far', 'slots': 'Bond slots that fill up'}
 LAW_TIPS = {
     'leader': 'The original: respond to the highest values among the 21 nearest',
     'electric': 'Opposite values attract, similar values repel. Clumps cancel\n'
@@ -64,7 +68,9 @@ LAW_TIPS = {
     'magnet': 'Each particle is a small magnet; colour shows where it points.\n'
               'Preference 0 sets its strength',
     'bonds': 'Similar particles bond firmly when close. Beyond that, a weak\n'
-             'version of follow the leader'}
+             'version of follow the leader',
+    'slots': 'Each particle has 1 to 4 bond slots, and a bond uses one up on both.\n'
+             'Full groups can only join by weaker ties: groups in units in clusters'}
 
 POINT_VERT = '''
 #version 410 core
@@ -334,6 +340,32 @@ def angle_colors(angle):
     return (0.5 + 0.5 * np.cos(angle[:, None] - 2 * np.pi / 3 * np.arange(3))).astype(np.float32)
 
 
+def label_colors(labels):
+    """A colour per group that stays while its lowest-numbered member does;
+    particles on their own are grey."""
+    a = 2 * np.pi * (labels * 0.61803399 % 1)
+    c = 0.62 + 0.38 * np.cos(a[:, None] - 2 * np.pi / 3 * np.arange(3))
+    c[np.bincount(labels)[labels] < 2] = 0.4
+    return c.astype(np.float32)
+
+
+SLOT_COLORS = np.array([[0.55, 0.55, 0.55], [0.35, 0.75, 1.0], [1.0, 0.85, 0.3], [1.0, 0.4, 0.45]], 'f4')
+
+
+def bond_lines(pos, bonded, centre=None):
+    """Line vertices (x, y, r, g, b) for the strong and second bonds; with a
+    centre, x and y are relative to it."""
+    out = []
+    for kind, col in enumerate(((1.0, 1.0, 1.0), (0.3, 0.6, 1.0))):
+        i, j = bonded.bonds(kind).T
+        a, b = pos[i], pos[j] - pos[i]
+        if centre is not None:
+            a = a - centre - np.round(a - centre)
+        ends = np.stack([a, a + b - np.round(b)], 1).reshape(-1, 2)     # the short way round
+        out.append(np.hstack([ends, np.tile(col, (len(ends), 1))]))
+    return np.vstack(out).astype('f4')
+
+
 def main():
     law = sys.argv[1] if len(sys.argv) > 1 else 'leader'
     if law not in LAWS:
@@ -362,6 +394,7 @@ def main():
     # Particle buffers (colour = first 3 prefs mapped to RGB; prefs never change)
     pos, prefs = sim.init()
     angle, kicks = forces.start_angles(sim.N), np.random.default_rng(0)
+    bonded = slots.Slots(prefs)
     stats = MoveStats(pos)
     colors = np.clip((prefs[:, :3] + 1.0) * 0.5, 0, 1).astype(np.float32)
     vbo_pos = ctx.buffer(pos.astype(np.float32).tobytes())
@@ -391,6 +424,8 @@ def main():
         for c in (vbo_col, vbo_move))
     vao_lines, vao_marks = (ctx.vertex_array(p, [(vbo_over, '2f 3f', 'in_pos', 'in_color')])
                             for p in (prog_lines, prog_dots))
+    vbo_bonds = ctx.buffer(reserve=sim.N * slots.MOST * 2 * 5 * 4)
+    vao_bonds = ctx.vertex_array(prog_lines, [(vbo_bonds, '2f 3f', 'in_pos', 'in_color')])
     label_tex, labels, cell_w, cell_h = make_labels(ctx, int(15 * retina))
     prog_label = ctx.program(vertex_shader=LABEL_VERT, fragment_shader=LABEL_FRAG)
     prog_label['tex'] = 1
@@ -421,6 +456,8 @@ def main():
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
                  near=True, picked=int(((pos - 0.5) ** 2).sum(1).argmin()), zoom=None,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
+                 ones=slots.ONES, second=slots.SECOND, limit=True, weak=slots.WEAK,
+                 weak_reach=slots.WEAK_REACH, slot_jiggle=slots.JIGGLE, tint='group',
                  panel=True,
                  yaw=np.radians(35), pitch=np.radians(20), drag=None)
 
@@ -445,8 +482,8 @@ def main():
         elif key == glfw.KEY_N:
             state['near'] = not state['near']
         elif key in (glfw.KEY_MINUS, glfw.KEY_EQUAL):
-            name, lo, hi, by = {'leader': ('n_nbr', 1, 100, 1), 'bonds': ('n_far', 1, 100, 1)
-                                }.get(state['law'], ('reach', 1.0, 20.0, 0.5))
+            name, lo, hi, by = {'leader': ('n_nbr', 1, 100, 1), 'bonds': ('n_far', 1, 100, 1),
+                                'slots': ('weak_reach', 1.0, 5.0, 0.5)}.get(state['law'], ('reach', 1.0, 20.0, 0.5))
             state[name] = min(hi, max(lo, state[name] + (by if key == glfw.KEY_EQUAL else -by)))
         elif key == glfw.KEY_C:
             state['color_move'] = not state['color_move']
@@ -460,7 +497,8 @@ def main():
             laws = list(LAWS)
             state['law'] = laws[(laws.index(state['law']) + 1) % len(laws)]
         elif key == glfw.KEY_J:
-            state['jiggle'] = next((j for j in JIGGLES if j > state['jiggle'] + 1e-6), 0.0)
+            name = 'slot_jiggle' if state['law'] == 'slots' else 'jiggle'
+            state[name] = next((j for j in JIGGLES if j > state[name] + 1e-6), 0.0)
         elif key == glfw.KEY_L:
             rules = solve.RULES
             state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
@@ -512,6 +550,7 @@ def main():
     panel = Panel(window)          # after the callbacks: it passes events on
 
     seen_now = []                  # what the picked particle sees, this frame
+    levels_now = []                # groups, units and clusters, this frame (law 'slots')
 
     def draw_leader_options():
         panel.heading('Rule  [L]')
@@ -538,6 +577,35 @@ def main():
             "Move to where the leaders will be, not where they are:\n"
             'one linear solve per step. Slower')
 
+    def draw_slot_options():
+        panel.heading('Slots')
+        state['limit'] = panel.checkbox(
+            'Bonds use up slots', state['limit'],
+            'Off: no limit on bonds, for comparison. Everything that touches\n'
+            'then fuses, and there is only one level')
+        if state['limit']:
+            state['ones'] = panel.slider_float(
+                'One strong slot', state['ones'], 0.0, 1.0,
+                'Share of particles with a single strong slot; the rest have 2 to 4.\n'
+                'More of them: smaller groups. Preference 0 decides who')
+            state['second'] = panel.slider_float(
+                'Have second bond', state['second'], 0.0, 1.0,
+                'Share of particles with a slot for the weaker bond, which joins\n'
+                'full groups into units. Preference 1 decides who')
+        state['weak'] = panel.slider_float(
+            'Weak pull x1000', state['weak'] * 1000, 0.0, 1.0,
+            'Pull between everyone nearby; it never fills up. Gathers units into\n'
+            'clusters: at 0.05 they still swap members, at 0.2 they only merge') / 1000
+        state['room'] = panel.slider_float(
+            'Room', state['room'], 0.1, 0.55, 'Space each particle keeps, in average spacings')
+        state['slot_jiggle'] = panel.slider_float(
+            'Jiggle  [J]', state['slot_jiggle'], 0.0, 0.1,
+            'Random kick each step, like temperature. At 0 groups hardly meet;\n'
+            'high values break bonds')
+        if levels_now:
+            panel.text('Typical size: group {:.1f}, unit {:.1f}, cluster {:.1f}'.format(
+                *map(slots.typical, levels_now[0])))
+
     def draw_neighbourhood_options():
         panel.heading('Neighbourhood  [N]')
         state['near'] = panel.checkbox(
@@ -562,6 +630,11 @@ def main():
                 'Nearest beyond  [- / =]', state['n_far'], 1, 100,
                 'How many of the nearest beyond the bonds each one looks at\n'
                 'to find its leaders')
+        elif state['law'] == 'slots':
+            state['weak_reach'] = panel.slider_float(
+                'Weak reach  [- / =]', state['weak_reach'], 1.0, 5.0,
+                'How far the weak pull reaches, in average spacings.\n'
+                'Bonds form and hold within 0.6, the inner ring')
         else:
             state['reach'] = panel.slider_float(
                 'Reach  [- / =]', state['reach'], 1.0, 20.0,
@@ -593,6 +666,8 @@ def main():
             state['law'] = panel.choice(LAWS, state['law'], LAW_TIPS)
             if state['law'] == 'leader':
                 draw_leader_options()
+            elif state['law'] == 'slots':
+                draw_slot_options()
             else:
                 panel.heading('Force')
                 state['pull'] = panel.slider_float(
@@ -619,10 +694,14 @@ def main():
                 state['rotate'] = panel.checkbox('Auto-rotate  [O]', state['rotate'])
             panel.heading('Left view colours  [C]')
             state['color_move'] = panel.choice(
-                {False: 'Direction' if state['law'] == 'magnet' else 'Preferences',
+                {False: {'magnet': 'Direction', 'slots': 'Groups or slots'}.get(state['law'], 'Preferences'),
                  True: 'Movement'}, state['color_move'],
                 {False: 'Red, green, blue = the three preferences\n(magnets: where each one points)',
                  True: 'Purple = low, yellow = high, by the measure below'})
+            if state['law'] == 'slots' and not state['color_move']:
+                state['tint'] = panel.choice(TINTS, state['tint'], {
+                    'group': 'One colour per group. White lines: strong bonds, blue: second',
+                    'slots': 'Grey 1, blue 2, yellow 3, red 4'})
 
             if state['view'] == 'prefs' or state['color_move']:
                 panel.heading('Movement measure  [M]')
@@ -646,7 +725,7 @@ def main():
     t_window, steps_window = time.perf_counter(), 0
     t_last = time.perf_counter()
     lo = hi = 0.0
-    shown_angle = False
+    recoloured = False
     spacing = 1 / np.sqrt(sim.N)
 
     while not glfw.window_should_close(window):
@@ -654,6 +733,7 @@ def main():
         if state['reset']:
             pos, _ = sim.init()
             angle, kicks = forces.start_angles(sim.N), np.random.default_rng(0)
+            bonded = slots.Slots(prefs)
             stats.reset(pos)
             vbo_pos.write(pos.astype(np.float32).tobytes())
             step_count, state['reset'] = 0, False
@@ -666,10 +746,16 @@ def main():
         # skipped for render_every > 1, so it all looks the same at any speed.
         variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
         who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds' else ('reach',))}
+        slotted = state['law'] == 'slots'
+        fades = {k: state[k] for k in ('weak', 'weak_reach', 'room')}
+        if slotted:
+            bonded.slots = slots.slot_counts(prefs, state['ones'], state['second'], state['limit'])
         if state['running']:
             for _ in range(state['render_every']):
                 if state['law'] == 'leader':
                     new_pos = solve.step(pos, prefs, **variant)
+                elif slotted:
+                    new_pos = bonded.step(pos, jiggle=state['slot_jiggle'], rng=kicks, **fades)
                 else:
                     new_pos, angle = forces.step(pos, prefs, angle, state['law'], state['pull'],
                                                  state['room'], state['jiggle'], kicks, **who)
@@ -687,9 +773,17 @@ def main():
                 trail, trail2 = trail2, trail
 
         magnets = state['law'] == 'magnet'
-        if magnets or shown_angle:             # colour = direction, or back again
-            vbo_col.write((angle_colors(angle) if magnets else colors).tobytes())
-            shown_angle = magnets
+        levels_now[:] = [bonded.levels(pos)] if slotted else []
+        shown = colors
+        if magnets:
+            shown = angle_colors(angle)        # colour = direction
+        elif slotted and state['tint'] == 'slots':
+            shown = SLOT_COLORS[np.minimum(bonded.slots[0], 4) - 1]
+        elif slotted:
+            shown = label_colors(levels_now[0][list(TINTS).index(state['tint'])])
+        if shown is not colors or recoloured:  # or back again
+            vbo_col.write(shown.tobytes())
+            recoloured = shown is not colors
 
         mode = MODES[state['mode']]
         if state['view'] == 'prefs' or state['color_move']:
@@ -704,12 +798,12 @@ def main():
         seen_now.clear()
         if state['near'] or state['view'] == 'closeup':
             i = state['picked']
-            seen = look(pos, prefs, angle, i, state['law'],
-                        **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
-                                                 'room', 'reach', 'bond_reach', 'n_far')})
+            seen = bonded.look(pos, i, **fades) if slotted else look(
+                pos, prefs, angle, i, state['law'],
+                **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
+                                         'room', 'reach', 'bond_reach', 'n_far')})
             seen_now.append(seen)
-            verts, n_lines, n_marks = overlay(seen, angle_colors(angle) if magnets else colors,
-                                              i, spacing)
+            verts, n_lines, n_marks = overlay(seen, shown, i, spacing)
             vbo_over.write(verts.tobytes())
             flags = np.zeros(sim.N, 'f4')
             flags[seen['ids']] = flags[i] = 1
@@ -725,6 +819,12 @@ def main():
             vao_lines.render(moderngl.LINES, vertices=n_lines)
             vao_marks.render(moderngl.POINTS, vertices=n_marks, first=n_lines)
 
+        def draw_bonds(verts, origin, scale):
+            if len(verts):
+                vbo_bonds.write(verts.tobytes())
+                prog_lines['origin'].value, prog_lines['scale'].value = origin, scale
+                vao_bonds.render(moderngl.LINES, vertices=len(verts))
+
         # Screen: particles left; trails, close-up or 3D preference space right
         ctx.screen.use()
         ctx.viewport = (0, 0, fb_w, fb_h)
@@ -732,6 +832,8 @@ def main():
         ctx.viewport = (panel_w, 0, view_w, fb_h)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         (vao_dots_move if state['color_move'] else vao_dots).render(moderngl.POINTS)
+        if slotted:
+            draw_bonds(bond_lines(pos, bonded), (-1.0, -1.0), 2.0)
         if state['near']:
             at, edge = pos[i] % 1.0, seen['circles'][-1] * spacing
             for sx in (-1, 0, 1):              # again where it wraps round the edge
@@ -764,6 +866,8 @@ def main():
             prog_close['zoom'].value, prog_close['size'].value = state['zoom'], size
             draw_overlay((0.0, 0.0), state['zoom'], 0.4 * size)
             (vao_close_move if state['color_move'] else vao_close).render(moderngl.POINTS)
+            if slotted:
+                draw_bonds(bond_lines(pos, bonded, pos[i] % 1.0), (0.0, 0.0), state['zoom'])
             vao_marks.render(moderngl.POINTS, vertices=1, first=n_lines + n_marks - 1)
         else:
             trail[0].use(0)
@@ -783,7 +887,7 @@ def main():
             frames, t_window, steps_window = 0, now, step_count
         status = "running" if state['running'] else "paused"
         rule = (solve.describe(**variant) if state['law'] == 'leader' else
-                f"{LAWS[state['law']]}, jiggle {state['jiggle']:.3g}")
+                f"{LAWS[state['law']]}, jiggle {state['slot_jiggle' if slotted else 'jiggle']:.3g}")
         title = (f"sim_minimal [{status}]  {rule}  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")
