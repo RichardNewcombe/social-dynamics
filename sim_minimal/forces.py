@@ -41,11 +41,10 @@ def start_angles(n, seed=0):
 
 
 @njit(fastmath=True, inline='always')
-def _feel_values(x, y, v, xi, yi, vi, room2, reach2):
+def _feel_values(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
     """Sum over particles x, y of match / (max(r, room)^2 r) * (dx, dy). No
     branches, so the processor handles several particles at a time."""
     ax = ay = 0.0
-    v0, v1, v2 = v[0], v[1], v[2]
     p0, p1, p2 = vi
     for s in range(len(x)):
         dx, dy = x[s] - xi, y[s] - yi
@@ -60,10 +59,9 @@ def _feel_values(x, y, v, xi, yi, vi, room2, reach2):
 
 
 @njit(fastmath=True, inline='always')
-def _feel_magnets(x, y, v, xi, yi, vi, room2, reach2):
-    """The same for magnets, v = (cos, sin, strength); also the torque."""
+def _feel_magnets(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
+    """The same for magnets, values = (cos, sin, strength); also the torque."""
     ax = ay = turn = 0.0
-    v0, v1, v2 = v[0], v[1], v[2]
     ci, si, wi = vi
     for s in range(len(x)):
         dx, dy = x[s] - xi, y[s] - yi
@@ -86,7 +84,7 @@ def _feel_magnets(x, y, v, xi, yi, vi, room2, reach2):
 
 
 @njit(parallel=True, cache=True)
-def _pairs(x, y, v, magnets, room, reach, start, g, touch):
+def _pairs(x, y, v0, v1, v2, magnets, room, reach, start, g, touch):
     """For particles sorted by grid cell: move and turn from everyone closer
     than reach, up to a constant, and a list of who is closer than touch
     (count per particle, ids). Lengths are fractions of the square."""
@@ -112,14 +110,15 @@ def _pairs(x, y, v, magnets, room, reach, start, g, touch):
                     if lo > hi:
                         continue
                     a, b = start[row + lo], start[row + hi + 1]
+                    xs, ys, s0, s1, s2 = x[a:b], y[a:b], v0[a:b], v1[a:b], v2[a:b]
                     for i in mine:
-                        vi = v[0, i], v[1, i], v[2, i]
+                        vi = v0[i], v1[i], v2[i]
                         if magnets:
-                            fx, fy, t = _feel_magnets(x[a:b], y[a:b], v[:, a:b], x[i], y[i], vi,
+                            fx, fy, t = _feel_magnets(xs, ys, s0, s1, s2, x[i], y[i], vi,
                                                       room * room, reach * reach)
                             turn[i] += t
                         else:
-                            fx, fy = _feel_values(x[a:b], y[a:b], v[:, a:b], x[i], y[i], vi,
+                            fx, fy = _feel_values(xs, ys, s0, s1, s2, x[i], y[i], vi,
                                                   room * room, reach * reach)
                         move[i, 0] += fx
                         move[i, 1] += fy
@@ -311,6 +310,41 @@ def _wrapped(pos):
     return q
 
 
+@njit(cache=True)
+def _sorted(values, order):
+    """values[order] (N, K) as float64 columns (K, N)."""
+    out = np.empty((values.shape[1], len(order)))
+    for s in range(len(order)):
+        for k in range(len(out)):
+            out[k, s] = values[order[s], k]
+    return out
+
+
+@njit(cache=True)
+def _advance(x, y, move, kick, order, d):
+    """Move everyone in place: capped moves plus the kicks (which are in the
+    original order, and may be empty)."""
+    for s in range(len(x)):
+        size = np.sqrt(move[s, 0] ** 2 + move[s, 1] ** 2)
+        f = d * min(1.0, MAX_MOVE / max(size, 1e-12))
+        x[s] += move[s, 0] * f
+        y[s] += move[s, 1] * f
+        if len(kick):
+            x[s] += kick[order[s], 0] * d
+            y[s] += kick[order[s], 1] * d
+
+
+@njit(cache=True)
+def _unsorted(x, y, turn, order, angle):
+    """Back to the original order: positions (N, 2) and new directions."""
+    pos, new = np.empty((len(x), 2)), np.empty(len(x))
+    for s in range(len(x)):
+        i = order[s]
+        pos[i, 0], pos[i, 1] = x[s] % 1.0, y[s] % 1.0
+        new[i] = angle[i] + min(max(turn[s], -0.3), 0.3)
+    return pos, new
+
+
 def _felt(q, prefs, angle, law, pull, room, reach):
     """Moves (in spacings) and turns under the electric, gravity or magnet law,
     for particles sorted by grid cell. Returns the order, positions, moves,
@@ -319,22 +353,21 @@ def _felt(q, prefs, angle, law, pull, room, reach):
     d = 1 / np.sqrt(n)
     g = max(3, int(np.sqrt(n)))                  # cells one spacing wide
     start, order = _build_grid(q, g)
-    x, y = np.ascontiguousarray(q[order].T)
-    p = prefs[order].astype(np.float64).T
+    x, y = _sorted(q, order)
+    p = _sorted(prefs, order)
     near, touch = max(room, 0.1) * d, (room + 0.35) * d       # no blow-up when touching
     args = near, reach * d, start, g, touch
     if law == 'magnet':
         a = angle[order]
-        v = np.stack([np.cos(a), np.sin(a), 0.5 + 0.5 * np.abs(p[0])])
-        move, turn, count, ids = _pairs(x, y, v, True, *args)
+        v = np.cos(a), np.sin(a), 0.5 + 0.5 * np.abs(p[0])
+        move, turn, count, ids = _pairs(x, y, *v, True, *args)
         w = pull * MAGNET
         move, turn = move * (w * d ** 4), turn * (20 * w * d ** 3)
     else:
         move = 0.0
         for k in range(0, len(p), 3):            # three preferences at a time
-            v = np.zeros((3, n))
-            v[:len(p[k:k + 3])] = p[k:k + 3]
-            part, turn, count, ids = _pairs(x, y, v, False, *args)
+            v = [p[k + m] if k + m < len(p) else np.zeros(n) for m in range(3)]
+            part, turn, count, ids = _pairs(x, y, *v, False, *args)
             move = move + part * ((pull if law == 'gravity' else -pull) * d ** 2)
     return order, x, y, move, turn, (x, y, count, ids, touch)
 
@@ -359,22 +392,15 @@ def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None, **w
     who: reach, or bond_reach and n_far (see moves)."""
     n = len(pos)
     d = 1 / np.sqrt(n)
+    kick = rng.normal(0, jiggle, (n, 2)) if jiggle > 0 else np.empty((0, 2))
     if law == 'bonds':
         move, turn = moves(pos, prefs, angle, law, pull, room, **who)
+        x, y = pos.T.copy()
+        order, listed = np.arange(n), None
     else:
         reach = float(who.get('reach', REACH))
         order, x, y, move, turn, listed = _felt(_wrapped(pos), prefs, angle, law, pull, room, reach)
-    size = np.sqrt((move ** 2).sum(axis=1, keepdims=True))
-    move *= np.minimum(1.0, MAX_MOVE / np.maximum(size, 1e-12))
-    kick = rng.normal(0, jiggle, move.shape) if jiggle > 0 else None
-    turn = np.clip(turn, -0.3, 0.3)
-    if law == 'bonds':
-        return separate(pos + (move if kick is None else move + kick) * d, room), angle + turn
-    if kick is not None:
-        move += kick[order]
-    x, y = x + move[:, 0] * d, y + move[:, 1] * d
+        listed = (x.copy(), y.copy(), *listed[2:])
+    _advance(x, y, move, kick, order, d)
     _push_apart(x, y, room * d, listed)
-    new, new_angle = np.empty((n, 2)), np.empty(n)
-    new[order] = np.stack([x, y], 1) % 1.0
-    new_angle[order] = angle[order] + turn
-    return new, new_angle
+    return _unsorted(x, y, turn, order, angle)
