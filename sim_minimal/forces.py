@@ -12,6 +12,12 @@ the closer it is. Distances are in particle spacings (1 / sqrt(N)).
     bonds      strong short bonds between similar particles, and beyond them
                the original rule (follow the highest value), much weaker.
 
+Electric and gravity can also `average` like the original rule: distances are
+normalised away, so near and far count the same, and each particle moves by
+the average direction, weighted by how well it matches each one:
+    move = AVERAGE * pull * sum(match * direction) / sum(|match|)
+Each divides by its own total, so the pulls are no longer equal both ways.
+
 In every law particles take up space: after each move, any closer than `room`
 are pushed apart. Pairs pull equally on each other, except in the far part of
 'bonds'. Who is felt: everyone within `reach`, or for 'bonds' everyone within
@@ -31,6 +37,7 @@ PASSES = 6           # rounds of separating overlapping particles, every step
 BLOCKS, MANY = 48, 8000    # parts shared out to threads; particles that make it worth it
 MOST_NEAR = 24       # places in the list of near ones (it is remade longer if needed)
 MAX_MOVE = 0.08      # most a particle moves in one step
+AVERAGE = 50         # with the default pull, 0.2 spacings if all pull one way
 MAGNET = 0.03        # magnet strength, on the scale of the electric force
 BOND_REACH, BOND_PULL, ALIKE, N_FAR = 0.6, 0.15, 0.6, 21   # law 'bonds'
 
@@ -59,6 +66,25 @@ def _feel_values(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
 
 
 @njit(fastmath=True, inline='always')
+def _feel_directions(x, y, v0, v1, v2, xi, yi, vi, reach2):
+    """Sum of match * unit vector, and of |match|: near and far count alike."""
+    ax = ay = total = 0.0
+    p0, p1, p2 = vi
+    for s in range(len(x)):
+        dx, dy = x[s] - xi, y[s] - yi
+        dx -= np.round(dx)
+        dy -= np.round(dy)
+        r2 = dx * dx + dy * dy
+        w = p0 * v0[s] + p1 * v1[s] + p2 * v2[s]
+        w = w if 0 < r2 <= reach2 else 0.0
+        f = w / np.sqrt(r2 + 1e-24)
+        ax += f * dx
+        ay += f * dy
+        total += abs(w)
+    return ax, ay, total
+
+
+@njit(fastmath=True, inline='always')
 def _feel_magnets(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
     """The same for magnets, values = (cos, sin, strength); also the torque."""
     ax = ay = turn = 0.0
@@ -84,9 +110,10 @@ def _feel_magnets(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
 
 
 @njit(parallel=True, cache=True)
-def _pairs(x, y, v0, v1, v2, magnets, room, reach, start, g, touch, most):
-    """For particles sorted by grid cell: move and turn from everyone closer
-    than reach, up to a constant, and a list of who is closer than touch
+def _pairs(x, y, v0, v1, v2, kind, room, reach, start, g, touch, most):
+    """For particles sorted by grid cell: what everyone closer than reach asks
+    of each, up to a constant: kind 0 the move; 1 (directions only) the move and
+    the total weight; 2 (magnets) the move and the turn. Also a list of who is closer than touch
     (count per particle, ids). Lengths are fractions of the square."""
     n = len(x)
     move, turn = np.zeros((n, 2)), np.zeros(n)
@@ -113,9 +140,13 @@ def _pairs(x, y, v0, v1, v2, magnets, room, reach, start, g, touch, most):
                     xs, ys, s0, s1, s2 = x[a:b], y[a:b], v0[a:b], v1[a:b], v2[a:b]
                     for i in mine:
                         vi = v0[i], v1[i], v2[i]
-                        if magnets:
+                        if kind == 2:
                             fx, fy, t = _feel_magnets(xs, ys, s0, s1, s2, x[i], y[i], vi,
                                                       room * room, reach * reach)
+                            turn[i] += t
+                        elif kind == 1:
+                            fx, fy, t = _feel_directions(xs, ys, s0, s1, s2, x[i], y[i], vi,
+                                                         reach * reach)
                             turn[i] += t
                         else:
                             fx, fy = _feel_values(xs, ys, s0, s1, s2, x[i], y[i], vi,
@@ -355,7 +386,8 @@ def _unsorted(x, y, turn, order, angle):
     return pos, new
 
 
-def _felt(q, prefs, angle, law, pull, room, reach, max_move=MAX_MOVE):
+def _felt(q, prefs, angle, law, pull, room, reach, max_move=MAX_MOVE,
+          average=False):
     """Moves (in spacings) and turns under the electric, gravity or magnet law,
     for particles sorted by grid cell. Returns the order, positions, moves,
     turns and the list of near ones for _push_apart."""
@@ -370,27 +402,36 @@ def _felt(q, prefs, angle, law, pull, room, reach, max_move=MAX_MOVE):
     if law == 'magnet':
         a = angle[order]
         v = np.cos(a), np.sin(a), 0.5 + 0.5 * np.abs(p[0])
-        move, turn, count, ids = _pairs(x, y, *v, True, *args)
+        move, turn, count, ids = _pairs(x, y, *v, 2, *args)
         w = pull * MAGNET
         move, turn = move * (w * d ** 4), turn * (20 * w * d ** 3)
+    elif average:
+        if len(p) > 3:
+            raise ValueError('averaging takes at most 3 preferences')
+        v = [p[k] if k < len(p) else np.zeros(n) for k in range(3)]
+        move, total, count, ids = _pairs(x, y, *v, 1, *args)
+        sign = AVERAGE * (pull if law == 'gravity' else -pull)
+        move, turn = move * (sign / np.maximum(total, 1e-12))[:, None], np.zeros(n)
     else:
         move = 0.0
         for k in range(0, len(p), 3):            # three preferences at a time
             v = [p[k + m] if k + m < len(p) else np.zeros(n) for m in range(3)]
-            part, turn, count, ids = _pairs(x, y, *v, False, *args)
+            part, turn, count, ids = _pairs(x, y, *v, 0, *args)
             move = move + part * ((pull if law == 'gravity' else -pull) * d ** 2)
     return order, x, y, move, turn, (x, y, count, ids, touch * d)
 
 
 def moves(pos, prefs, angle, law, pull=PULL, room=ROOM, reach=REACH,
-          bond_reach=BOND_REACH, n_far=N_FAR):
-    """What the law asks of each particle: (move in spacings, turn)."""
+          bond_reach=BOND_REACH, n_far=N_FAR, average=False):
+    """What the law asks of each particle: (move in spacings, turn). average
+    is for electric and gravity only."""
     n, q = len(pos), _wrapped(pos)
     if law == 'bonds':
         g = max(1, int(np.sqrt(n / 5)))
         return _bonds(q, prefs.astype(np.float64), pull, room, bond_reach, n_far, 1 / np.sqrt(n),
                       *_build_grid(q, g), g), np.zeros(n)
-    order, _, _, sorted_move, sorted_turn, _ = _felt(q, prefs, angle, law, pull, room, float(reach))
+    order, _, _, sorted_move, sorted_turn, _ = _felt(q, prefs, angle, law, pull, room, float(reach),
+                                                        average=average)
     move, turn = np.empty((n, 2)), np.empty(n)
     move[order], turn[order] = sorted_move, sorted_turn
     return move, turn
@@ -401,7 +442,7 @@ def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None,
     """Advance one step. Returns (new positions, new magnet directions).
     jiggle: size of the random kick each step, in spacings (needs rng).
     max_move: moves longer than this are cut to it, in spacings.
-    who: reach, or bond_reach and n_far (see moves)."""
+    who: reach and average, or bond_reach and n_far (see moves)."""
     n = len(pos)
     d = 1 / np.sqrt(n)
     kick = rng.normal(0, jiggle, (n, 2)) if jiggle > 0 else np.empty((0, 2))
@@ -412,7 +453,7 @@ def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None,
     else:
         reach = float(who.get('reach', REACH))
         order, x, y, move, turn, listed = _felt(_wrapped(pos), prefs, angle, law, pull, room, reach,
-                                                 max_move)
+                                                 max_move, who.get('average', False))
         listed = (x.copy(), y.copy(), *listed[2:])
     _advance(x, y, move, kick, order, d, max_move)
     _push_apart(x, y, room, max_move, listed)

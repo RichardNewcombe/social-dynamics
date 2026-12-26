@@ -24,6 +24,8 @@ does; drag its title to move it). The same options as keys:
   [ / ]       movement window W (halve / double, in steps)
   F           law: follow the leader -> electric -> gravity -> magnet -> bonds
               -> slots
+  A           electric and gravity: average the directions, as the original rule
+              does, instead of adding up pulls that weaken with distance
   X           particles: 2,000 <-> 20,000 (starts again). Same spacing-to-size
               ratios, so 20,000 is a larger piece of the same world
   J           jiggle: off -> 0.01 -> 0.02 -> 0.04 (not for follow the leader)
@@ -471,7 +473,7 @@ def main():
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
                  near=True, picked=middle(pos), zoom=None, n=n,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
-                 max_move=forces.MAX_MOVE,
+                 max_move=forces.MAX_MOVE, average=False,
                  ones=slots.ONES, second=slots.SECOND, limit=True, weak=slots.WEAK,
                  weak_reach=slots.WEAK_REACH, slot_jiggle=slots.JIGGLE, tint='group',
                  panel=True,
@@ -512,6 +514,8 @@ def main():
         elif key == glfw.KEY_F:
             laws = list(LAWS)
             state['law'] = laws[(laws.index(state['law']) + 1) % len(laws)]
+        elif key == glfw.KEY_A:
+            state['average'] = not state['average']
         elif key == glfw.KEY_X:
             state['n'] = COUNTS[0] if state['n'] == COUNTS[1] else COUNTS[1]
         elif key == glfw.KEY_J:
@@ -693,6 +697,13 @@ def main():
                 draw_slot_options()
             else:
                 panel.heading('Force')
+                if state['law'] in ('electric', 'gravity'):
+                    state['average'] = panel.checkbox(
+                        'Average directions  [A]', state['average'],
+                        'Like the original rule: distances are normalised away, so near\n'
+                        'and far count the same, and each particle moves by the average\n'
+                        'direction, weighted by how well it matches each one it sees.\n'
+                        'Off: added up, and weaker with distance squared')
                 state['pull'] = panel.slider_typed(
                     'Pull', state['pull'], 0.0005, 0.2, 10.0,
                     'How far a force moves a particle each step. Without jiggle,\n'
@@ -776,7 +787,8 @@ def main():
         # skipped for render_every > 1, so it all looks the same at any speed.
         h = sim.STEP_SIZE * np.sqrt(sim.N / len(pos)) if len(pos) != sim.N else sim.STEP_SIZE
         variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
-        who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds' else ('reach',))}
+        who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds'
+                                     else ('reach', 'average'))}
         slotted = state['law'] == 'slots'
         fades = {k: state[k] for k in ('weak', 'weak_reach', 'room')}
         if slotted:
@@ -833,7 +845,7 @@ def main():
             seen = bonded.look(pos, i, **fades) if slotted else look(
                 pos, prefs, angle, i, state['law'], h=h,
                 **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
-                                         'room', 'reach', 'bond_reach', 'n_far')})
+                                         'room', 'reach', 'bond_reach', 'n_far', 'average')})
             seen_now.append(seen)
             verts, n_lines, n_marks = overlay(seen, shown, i, spacing)
             vbo_over.write(verts.tobytes())
@@ -920,6 +932,8 @@ def main():
         status = "running" if state['running'] else "paused"
         rule = (solve.describe(**variant) if state['law'] == 'leader' else
                 f"{LAWS[state['law']]}, jiggle {state['slot_jiggle' if slotted else 'jiggle']:.3g}")
+        if state['average'] and state['law'] in ('electric', 'gravity'):
+            rule += ', averaged directions'
         title = (f"sim_minimal [{status}]  {rule}  {len(pos):,} particles  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")

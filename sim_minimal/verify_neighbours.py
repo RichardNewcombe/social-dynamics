@@ -52,7 +52,8 @@ def main():
         for _ in range(200):
             x, _ = forces.step(x, prefs, angle, law)
         for sizes in ({}, dict(n_far=60, bond_reach=1.2) if law == 'bonds' else dict(reach=2.0),
-                      dict(n_far=3) if law == 'bonds' else dict(reach=20.0)):
+                      dict(n_far=3) if law == 'bonds' else dict(reach=20.0),
+                      *([dict(average=True), dict(average=True, reach=3.0)] if law in ('electric', 'gravity') else [])):
             real = forces.moves(x, prefs, angle, law, **sizes)[0][some]
             gap = np.abs(real - drawn(x, law, **sizes)).max()
             check(f'{law} {sizes or "defaults"}', gap < 1e-9, f'(max diff {gap:.0e})')
