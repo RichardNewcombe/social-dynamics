@@ -84,13 +84,13 @@ def _feel_magnets(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
 
 
 @njit(parallel=True, cache=True)
-def _pairs(x, y, v0, v1, v2, magnets, room, reach, start, g, touch):
+def _pairs(x, y, v0, v1, v2, magnets, room, reach, start, g, touch, most):
     """For particles sorted by grid cell: move and turn from everyone closer
     than reach, up to a constant, and a list of who is closer than touch
     (count per particle, ids). Lengths are fractions of the square."""
     n = len(x)
     move, turn = np.zeros((n, 2)), np.zeros(n)
-    count, near = np.zeros(n, np.int64), np.empty((n, MOST_NEAR), np.int32)
+    count, near = np.zeros(n, np.int64), np.empty((n, most), np.int32)
     w = 1 / g
     rings = min(int(np.ceil(reach * g)), (g - 1) // 2)
     close = min(int(np.ceil(touch * g)), (g - 1) // 2)
@@ -223,10 +223,20 @@ def _rounds_threaded(x, y, sx, sy, count, near, room, spare, done):
     return done
 
 
-def _push_apart(x, y, room, listed=None):
-    """Push overlapping particles apart, in place: PASSES rounds. listed: a
-    list of near ones made earlier, as (x, y, count, near, touch)."""
-    n, done = len(x), 0
+def _list_size(room, max_move):
+    """How far the list of near ones reaches (in spacings), so that it stays
+    good while they move, and its number of places."""
+    spare = 0.35 + min(2.5 * max(max_move - MAX_MOVE, 0), 0.5)
+    return room + spare, int(MOST_NEAR * ((room + spare) / (room + 0.35)) ** 2)
+
+
+def _push_apart(x, y, room, max_move=MAX_MOVE, listed=None):
+    """Push overlapping particles apart, in place: PASSES rounds. Room and
+    max_move in spacings. listed: a list of near ones made earlier, as
+    (x, y, count, near, touch)."""
+    n, done, d = len(x), 0, 1 / np.sqrt(len(x))
+    reach, most = _list_size(room, max_move)
+    room, reach = room * d, reach * d
     rounds = _rounds_threaded if n > MANY else _rounds_plain
     while True:
         if listed is not None:
@@ -238,10 +248,10 @@ def _push_apart(x, y, room, listed=None):
         # (Re)make the list where they are now, with room for the fullest spot
         q = np.stack([x, y], 1) % 1.0
         q[q >= 1.0] = 0.0
-        touch = room + 0.35 / np.sqrt(n)
+        touch = reach
         g = min(max(3, int(1 / touch)), max(3, int(np.sqrt(n))))
         start, order = _build_grid(q, g)
-        sq, most = np.ascontiguousarray(q[order].T), MOST_NEAR
+        sq = _sorted(q, order)
         while True:
             count, ids = _lists(sq[0], sq[1], start, g, touch, most)
             if count.max(initial=0) <= most:
@@ -300,7 +310,7 @@ def _bonds(q, p, pull, room, bond_reach, n_far, d, start, order, g):
 def separate(pos, room):
     """Push every overlapping pair apart: PASSES rounds. Room in spacings."""
     x, y = pos.T.copy()
-    _push_apart(x, y, room / np.sqrt(len(pos)))
+    _push_apart(x, y, room)
     return np.stack([x, y], 1) % 1.0
 
 
@@ -321,12 +331,12 @@ def _sorted(values, order):
 
 
 @njit(cache=True)
-def _advance(x, y, move, kick, order, d):
+def _advance(x, y, move, kick, order, d, max_move):
     """Move everyone in place: capped moves plus the kicks (which are in the
     original order, and may be empty)."""
     for s in range(len(x)):
         size = np.sqrt(move[s, 0] ** 2 + move[s, 1] ** 2)
-        f = d * min(1.0, MAX_MOVE / max(size, 1e-12))
+        f = d * min(1.0, max_move / max(size, 1e-12))
         x[s] += move[s, 0] * f
         y[s] += move[s, 1] * f
         if len(kick):
@@ -345,7 +355,7 @@ def _unsorted(x, y, turn, order, angle):
     return pos, new
 
 
-def _felt(q, prefs, angle, law, pull, room, reach):
+def _felt(q, prefs, angle, law, pull, room, reach, max_move=MAX_MOVE):
     """Moves (in spacings) and turns under the electric, gravity or magnet law,
     for particles sorted by grid cell. Returns the order, positions, moves,
     turns and the list of near ones for _push_apart."""
@@ -355,8 +365,8 @@ def _felt(q, prefs, angle, law, pull, room, reach):
     start, order = _build_grid(q, g)
     x, y = _sorted(q, order)
     p = _sorted(prefs, order)
-    near, touch = max(room, 0.1) * d, (room + 0.35) * d       # no blow-up when touching
-    args = near, reach * d, start, g, touch
+    touch, most = _list_size(room, max_move)
+    args = max(room, 0.1) * d, reach * d, start, g, touch * d, most    # no blow-up when touching
     if law == 'magnet':
         a = angle[order]
         v = np.cos(a), np.sin(a), 0.5 + 0.5 * np.abs(p[0])
@@ -369,7 +379,7 @@ def _felt(q, prefs, angle, law, pull, room, reach):
             v = [p[k + m] if k + m < len(p) else np.zeros(n) for m in range(3)]
             part, turn, count, ids = _pairs(x, y, *v, False, *args)
             move = move + part * ((pull if law == 'gravity' else -pull) * d ** 2)
-    return order, x, y, move, turn, (x, y, count, ids, touch)
+    return order, x, y, move, turn, (x, y, count, ids, touch * d)
 
 
 def moves(pos, prefs, angle, law, pull=PULL, room=ROOM, reach=REACH,
@@ -386,9 +396,11 @@ def moves(pos, prefs, angle, law, pull=PULL, room=ROOM, reach=REACH,
     return move, turn
 
 
-def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None, **who):
+def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None,
+         max_move=MAX_MOVE, **who):
     """Advance one step. Returns (new positions, new magnet directions).
     jiggle: size of the random kick each step, in spacings (needs rng).
+    max_move: moves longer than this are cut to it, in spacings.
     who: reach, or bond_reach and n_far (see moves)."""
     n = len(pos)
     d = 1 / np.sqrt(n)
@@ -399,8 +411,9 @@ def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None, **w
         order, listed = np.arange(n), None
     else:
         reach = float(who.get('reach', REACH))
-        order, x, y, move, turn, listed = _felt(_wrapped(pos), prefs, angle, law, pull, room, reach)
+        order, x, y, move, turn, listed = _felt(_wrapped(pos), prefs, angle, law, pull, room, reach,
+                                                 max_move)
         listed = (x.copy(), y.copy(), *listed[2:])
-    _advance(x, y, move, kick, order, d)
-    _push_apart(x, y, room * d, listed)
+    _advance(x, y, move, kick, order, d, max_move)
+    _push_apart(x, y, room, max_move, listed)
     return _unsorted(x, y, turn, order, angle)

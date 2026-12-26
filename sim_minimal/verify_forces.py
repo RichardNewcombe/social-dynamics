@@ -28,12 +28,12 @@ def direct(pos, p, law, pull, room):
     return ((f / dist)[:, :, None] * r).sum(axis=1)
 
 
-def plain_step(pos, p, angle, law, room):
+def plain_step(pos, p, angle, law, room, pull=forces.PULL, max_move=forces.MAX_MOVE):
     """One whole step written out plainly, given the moves the law asks for."""
     d = 1 / np.sqrt(len(pos))
-    move, turn = forces.moves(pos, p, angle, law, room=room)
+    move, turn = forces.moves(pos, p, angle, law, pull, room)
     size = np.linalg.norm(move, axis=1, keepdims=True)
-    pos = pos + move * np.minimum(1, forces.MAX_MOVE / np.maximum(size, 1e-12)) * d
+    pos = pos + move * np.minimum(1, max_move / np.maximum(size, 1e-12)) * d
     for _ in range(forces.PASSES):
         r = pos[None] - pos[:, None]
         r = (r - np.round(r)) / d
@@ -96,6 +96,14 @@ def main():
                 worst = max(worst, np.abs(a - c - np.round(a - c)).max(), np.abs(b - e).max())
         check(f'{law}: a step equals one written out, also when crushed', worst < 1e-10,
               f'(max diff {worst:.0e})')
+
+    for law in forces.LAWS:
+        worst = 0.0
+        for x in (pos, crush):
+            for big in (dict(pull=0.008, max_move=0.16), dict(pull=1.0, max_move=0.6)):
+                a, b = forces.step(x, p, angle, law, **big)[0], plain_step(x, p, angle, law, forces.ROOM, **big)[0]
+                worst = max(worst, np.abs(a - b - np.round(a - b)).max())
+        check(f'{law}: the same with large pulls and moves', worst < 1e-10, f'(max diff {worst:.0e})')
 
     # Two magnets, one spacing apart along x
     two, one = np.array([[0.4, 0.5], [0.4 + 1 / np.sqrt(2) / 5, 0.5]]), np.ones((2, 3))

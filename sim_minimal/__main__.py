@@ -471,6 +471,7 @@ def main():
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
                  near=True, picked=middle(pos), zoom=None, n=n,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
+                 max_move=forces.MAX_MOVE,
                  ones=slots.ONES, second=slots.SECOND, limit=True, weak=slots.WEAK,
                  weak_reach=slots.WEAK_REACH, slot_jiggle=slots.JIGGLE, tint='group',
                  panel=True,
@@ -692,9 +693,16 @@ def main():
                 draw_slot_options()
             else:
                 panel.heading('Force')
-                state['pull'] = panel.slider_float(
-                    'Pull', state['pull'], 0.0005, 0.02,
-                    'How far a force moves a particle each step', log=True)
+                state['pull'] = panel.slider_typed(
+                    'Pull', state['pull'], 0.0005, 0.2, 10.0,
+                    'How far a force moves a particle each step. Without jiggle,\n'
+                    'twice the pull is like twice the speed, until most moves reach\n'
+                    'the largest step below. Raise both together to go faster', log=True)
+                state['max_move'] = panel.slider_typed(
+                    'Largest step', state['max_move'], 0.02, 0.5, 2.0,
+                    'No particle moves farther than this in one step, in average\n'
+                    'spacings. Raising it with Pull speeds things up, but squashes\n'
+                    'clumps: 2x is mild, 4x and more is clearly visible', log=True)
                 state['room'] = panel.slider_float(
                     'Room', state['room'], 0.1, 0.8,
                     'Space each particle keeps, in average spacings')
@@ -781,7 +789,8 @@ def main():
                     new_pos = bonded.step(pos, jiggle=state['slot_jiggle'], rng=kicks, **fades)
                 else:
                     new_pos, angle = forces.step(pos, prefs, angle, state['law'], state['pull'],
-                                                 state['room'], state['jiggle'], kicks, **who)
+                                                 state['room'], state['jiggle'], kicks,
+                                                 state['max_move'], **who)
                 stats.update(pos, new_pos)
                 pos = new_pos
                 step_count += 1

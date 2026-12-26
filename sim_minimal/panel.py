@@ -125,6 +125,28 @@ class Panel:
         self._tip(tip)
         return value
 
+    def slider_typed(self, label, value, lo, hi, most, tip='', log=False):
+        """Decimal slider from lo to hi with a box to type in beside it; a typed
+        value (Enter or click away) may go up to most, beyond the slider."""
+        flags = imgui.SliderFlags_.always_clamp.value | imgui.SliderFlags_.no_input.value
+        if log:
+            flags |= imgui.SliderFlags_.logarithmic.value
+        gap = imgui.get_style().item_inner_spacing.x
+        box = self.width * 0.17
+        imgui.set_next_item_width(self.width * 0.41 - box - gap)
+        moved, slid = imgui.slider_float('##slide ' + label, min(float(value), hi), lo, hi, '', flags)
+        self._tip(tip)
+        imgui.same_line(0, gap)
+        imgui.set_next_item_width(box)
+        typed = imgui.input_float(label, float(value), 0.0, 0.0, '%.4g')[1]
+        done = imgui.is_item_deactivated_after_edit()
+        self._tip(tip + '\nType any number up to %g and press Enter' % most)
+        if imgui.is_item_active() or done:
+            self._typing = label, typed
+        if done:
+            return min(max(self._typing[1], lo), most)
+        return slid if moved else value
+
     def text_input(self, label, value, tip=''):
         """Returns (text, entered): entered is True when Enter is pressed."""
         imgui.set_next_item_width(self.width * 0.41)
