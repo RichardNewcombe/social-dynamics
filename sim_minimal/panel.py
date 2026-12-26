@@ -115,13 +115,13 @@ class Panel:
         self._tip(tip)
         return value
 
-    def slider_float(self, label, value, lo, hi, tip='', log=False):
+    def slider_float(self, label, value, lo, hi, tip='', log=False, show='%.3f'):
         """Decimal slider; ctrl/cmd-click to type a value."""
         flags = imgui.SliderFlags_.always_clamp.value
         if log:
             flags |= imgui.SliderFlags_.logarithmic.value
         imgui.set_next_item_width(self.width * 0.41)
-        value = imgui.slider_float(label, float(value), lo, hi, '%.3f', flags)[1]
+        value = imgui.slider_float(label, float(value), lo, hi, show, flags)[1]
         self._tip(tip)
         return value
 

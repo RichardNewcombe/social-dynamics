@@ -15,7 +15,7 @@ from .sim import N_NBR, STEP_SIZE
 def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
          within=solve.NO_LIMIT, pull=forces.PULL, room=forces.ROOM, reach=forces.REACH,
          bond_reach=forces.BOND_REACH, n_far=forces.N_FAR, h=STEP_SIZE,
-         average=False):
+         average=False, softness=forces.EVERYONE):
     """Returns a dict:
         ids      the particles i sees, nearest first
         offsets  where they are, from i
@@ -71,7 +71,12 @@ def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
             f = -3 * pull * forces.MAGNET * s[i] * s[ids] / near ** 4
             v = aj[:, None] * mi + ai[:, None] * m + (m @ mi - 5 * ai * aj)[:, None] * u
             return dict(ids=ids, offsets=off[ids], pulls=f[:, None] * v, circles=circles)
-        w = pull * (p[ids] @ p[i]) * (1 if law == 'gravity' else -1)
+        heard = np.ones((len(ids), p.shape[1]))
+        if softness < forces.HARD and len(ids):
+            heard = (np.arange(len(ids))[:, None] == p[ids].argmax(0)).astype(float)
+        elif softness < forces.EVERYONE and len(ids):
+            heard = np.exp((p[ids] - p[ids].max(0)) / softness)
+        w = pull * ((heard * p[ids]) @ p[i]) * (1 if law == 'gravity' else -1)
         w = w * forces.AVERAGE / max(np.abs(w / pull).sum(), 1e-12) if average else w / near ** 2
     pulls = w[:, None] * off[ids] / np.maximum(dist[ids], 1e-12)[:, None]
     return dict(ids=ids, offsets=off[ids], pulls=pulls, circles=circles)

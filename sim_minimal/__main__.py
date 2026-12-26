@@ -26,10 +26,13 @@ does; drag its title to move it). The same options as keys:
               -> slots
   A           electric and gravity: average the directions, as the original rule
               does, instead of adding up pulls that weaken with distance
+  L           electric and gravity: one leader per preference <-> everyone
+  , / .       electric and gravity: how softly leaders are chosen (one leader
+              .. everyone); small = the highest values drown out the rest
   X           particles: 2,000 <-> 20,000 (starts again). Same spacing-to-size
               ratios, so 20,000 is a larger piece of the same world
   J           jiggle: off -> 0.01 -> 0.02 -> 0.04 (not for follow the leader)
-              L, B, V and tau below belong to follow the leader only
+              the keys below belong to follow the leader only
   L           rule: highest value leads -> best / worst match -> softmax
   , / .       softmax temperature tau (halve / double); small = one clear
               leader, large = a blend of all 21 neighbours
@@ -57,6 +60,7 @@ POINT_SIZE = 3.0              # at sim.N particles; smaller when there are more
 COUNTS = sim.N, 10 * sim.N
 PREF_POINT_SIZE = 6.0
 TAU_RANGE = 0.005, 2.0
+SOFTNESS = 0.01, 10.0         # the slider's ends stand for one leader and everyone
 VIEWS = 'trails', 'closeup', 'prefs'
 TINTS = {'group': 'Group (strong bonds)', 'unit': 'Unit (either bond)',
          'cluster': 'Cluster (touching)', 'slots': 'Number of slots'}
@@ -373,6 +377,12 @@ def bond_lines(pos, bonded, centre=None):
     return np.vstack(out).astype('f4')
 
 
+def softness_at(value):
+    """What a place on the softness slider means: its ends are 0 and infinity."""
+    lo, hi = SOFTNESS
+    return 0.0 if value <= lo * 1.001 else forces.EVERYONE if value >= hi * 0.999 else value
+
+
 def main():
     law = sys.argv[1] if len(sys.argv) > 1 else 'leader'
     if law not in LAWS:
@@ -474,6 +484,7 @@ def main():
                  near=True, picked=middle(pos), zoom=None, n=n,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
                  max_move=forces.MAX_MOVE, average=False,
+                 softness=forces.EVERYONE,
                  ones=slots.ONES, second=slots.SECOND, limit=True, weak=slots.WEAK,
                  weak_reach=slots.WEAK_REACH, slot_jiggle=slots.JIGGLE, tint='group',
                  panel=True,
@@ -521,6 +532,11 @@ def main():
         elif key == glfw.KEY_J:
             name = 'slot_jiggle' if state['law'] == 'slots' else 'jiggle'
             state[name] = next((j for j in JIGGLES if j > state[name] + 1e-6), 0.0)
+        elif key == glfw.KEY_L and state['law'] in ('electric', 'gravity'):
+            state['softness'] = 0.0 if state['softness'] > 0 else forces.EVERYONE
+        elif key in (glfw.KEY_COMMA, glfw.KEY_PERIOD) and state['law'] in ('electric', 'gravity'):
+            now = min(max(state['softness'], SOFTNESS[0]), SOFTNESS[1])
+            state['softness'] = softness_at(now * (2 if key == glfw.KEY_PERIOD else 0.5))
         elif key == glfw.KEY_L:
             rules = solve.RULES
             state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
@@ -700,10 +716,19 @@ def main():
                 if state['law'] in ('electric', 'gravity'):
                     state['average'] = panel.checkbox(
                         'Average directions  [A]', state['average'],
-                        'Like the original rule: distances are normalised away, so near\n'
+                        'Distances are normalised away, as in the original rule, so near\n'
                         'and far count the same, and each particle moves by the average\n'
                         'direction, weighted by how well it matches each one it sees.\n'
                         'Off: added up, and weaker with distance squared')
+                    soft = min(max(state['softness'], SOFTNESS[0]), SOFTNESS[1])
+                    state['softness'] = softness_at(panel.slider_float(
+                        'Leaders  [L , .]', soft, *SOFTNESS,
+                        'Who each particle listens to. Far left: only the one with the\n'
+                        'highest value of each preference within reach, as in the original\n'
+                        'rule. Far right: everyone. Between: the others are turned down\n'
+                        'the further their value is below the highest', log=True,
+                        show='one leader' if state['softness'] == 0 else
+                        'everyone' if state['softness'] == forces.EVERYONE else '%.3f'))
                 state['pull'] = panel.slider_typed(
                     'Pull', state['pull'], 0.0005, 0.2, 10.0,
                     'How far a force moves a particle each step. Without jiggle,\n'
@@ -788,7 +813,7 @@ def main():
         h = sim.STEP_SIZE * np.sqrt(sim.N / len(pos)) if len(pos) != sim.N else sim.STEP_SIZE
         variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
         who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds'
-                                     else ('reach', 'average'))}
+                                     else ('reach', 'average', 'softness'))}
         slotted = state['law'] == 'slots'
         fades = {k: state[k] for k in ('weak', 'weak_reach', 'room')}
         if slotted:
@@ -845,7 +870,7 @@ def main():
             seen = bonded.look(pos, i, **fades) if slotted else look(
                 pos, prefs, angle, i, state['law'], h=h,
                 **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
-                                         'room', 'reach', 'bond_reach', 'n_far', 'average')})
+                                         'room', 'reach', 'bond_reach', 'n_far', 'average', 'softness')})
             seen_now.append(seen)
             verts, n_lines, n_marks = overlay(seen, shown, i, spacing)
             vbo_over.write(verts.tobytes())
@@ -934,6 +959,8 @@ def main():
                 f"{LAWS[state['law']]}, jiggle {state['slot_jiggle' if slotted else 'jiggle']:.3g}")
         if state['average'] and state['law'] in ('electric', 'gravity'):
             rule += ', averaged directions'
+        if state['softness'] < forces.EVERYONE and state['law'] in ('electric', 'gravity'):
+            rule += f", leaders {state['softness']:.2g} soft" if state['softness'] else ', one leader each'
         title = (f"sim_minimal [{status}]  {rule}  {len(pos):,} particles  step {step_count}  "
                  f"render every {state['render_every']}  "
                  f"FPS {fps:.0f}  steps/s {sps:.0f}")

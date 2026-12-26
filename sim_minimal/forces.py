@@ -18,9 +18,15 @@ the average direction, weighted by how well it matches each one:
     move = AVERAGE * pull * sum(match * direction) / sum(|match|)
 Each divides by its own total, so the pulls are no longer equal both ways.
 
+They can also follow leaders like the original rule, more or less strictly.
+For each preference k, a particle turns the ones it sees down by
+    exp((their value of k - the highest value of k it sees) / softness)
+so softness 0 leaves one leader per preference and infinity leaves everyone.
+Unlike the original's softmax, these are not made to add up to 1.
+
 In every law particles take up space: after each move, any closer than `room`
 are pushed apart. Pairs pull equally on each other, except in the far part of
-'bonds'. Who is felt: everyone within `reach`, or for 'bonds' everyone within
+'bonds', when averaging and when following leaders. Who is felt: everyone within `reach`, or for 'bonds' everyone within
 `bond_reach` plus the `n_far` nearest beyond it.
 """
 
@@ -37,6 +43,8 @@ PASSES = 6           # rounds of separating overlapping particles, every step
 BLOCKS, MANY = 48, 8000    # parts shared out to threads; particles that make it worth it
 MOST_NEAR = 24       # places in the list of near ones (it is remade longer if needed)
 MAX_MOVE = 0.08      # most a particle moves in one step
+EVERYONE = np.inf    # softness: no leaders
+HARD = 0.003         # any softness below this counts as 0
 AVERAGE = 50         # with the default pull, 0.2 spacings if all pull one way
 MAGNET = 0.03        # magnet strength, on the scale of the electric force
 BOND_REACH, BOND_PULL, ALIKE, N_FAR = 0.6, 0.15, 0.6, 21   # law 'bonds'
@@ -110,11 +118,12 @@ def _feel_magnets(x, y, v0, v1, v2, xi, yi, vi, room2, reach2):
 
 
 @njit(parallel=True, cache=True)
-def _pairs(x, y, v0, v1, v2, kind, room, reach, start, g, touch, most):
+def _pairs(x, y, v0, v1, v2, u0, u1, u2, kind, room, reach, start, g, touch, most):
     """For particles sorted by grid cell: what everyone closer than reach asks
     of each, up to a constant: kind 0 the move; 1 (directions only) the move and
-    the total weight; 2 (magnets) the move and the turn. Also a list of who is closer than touch
-    (count per particle, ids). Lengths are fractions of the square."""
+    the total weight; 2 (magnets) the move and the turn. Also a list of who is
+    closer than touch (count per particle, ids). Lengths are fractions of the
+    square. The values are u of the one who feels and v of the one felt."""
     n = len(x)
     move, turn = np.zeros((n, 2)), np.zeros(n)
     count, near = np.zeros(n, np.int64), np.empty((n, most), np.int32)
@@ -139,7 +148,7 @@ def _pairs(x, y, v0, v1, v2, kind, room, reach, start, g, touch, most):
                     a, b = start[row + lo], start[row + hi + 1]
                     xs, ys, s0, s1, s2 = x[a:b], y[a:b], v0[a:b], v1[a:b], v2[a:b]
                     for i in mine:
-                        vi = v0[i], v1[i], v2[i]
+                        vi = u0[i], u1[i], u2[i]
                         if kind == 2:
                             fx, fy, t = _feel_magnets(xs, ys, s0, s1, s2, x[i], y[i], vi,
                                                       room * room, reach * reach)
@@ -156,6 +165,62 @@ def _pairs(x, y, v0, v1, v2, kind, room, reach, start, g, touch, most):
             for i in mine:
                 count[i] = _list_near(i, cx, cy, x, y, start, g, close, touch, near[i])
     return move, turn, count, near
+
+
+@njit(parallel=True, cache=True)
+def _leaders(x, y, p, reach, start, g):
+    """For each preference k and particle i (sorted by grid cell), who within
+    reach has the highest value: ids (K, N), -1 if there is nobody."""
+    lead = np.full(p.shape, -1)
+    w = 1 / g
+    rings = min(int(np.ceil(reach * g)), (g - 1) // 2)
+    for cy in prange(g):
+        for cx in range(g):
+            for i in range(start[cy * g + cx], start[cy * g + cx + 1]):
+                for oy in range(-rings, rings + 1):
+                    gap = max(0, abs(oy) - 1) * w
+                    if gap > reach:
+                        continue
+                    wide = min(rings, int(np.sqrt(reach * reach - gap * gap) * g) + 1)
+                    for ox in range(-wide, wide + 1):
+                        cell = ((cy + oy) % g) * g + (cx + ox) % g
+                        for j in range(start[cell], start[cell + 1]):
+                            for k in range(len(p)):
+                                if j == i or (lead[k, i] >= 0 and p[k, j] <= p[k, lead[k, i]]):
+                                    continue
+                                dx, dy = x[j] - x[i], y[j] - y[i]
+                                dx -= np.round(dx)
+                                dy -= np.round(dy)
+                                if dx * dx + dy * dy <= reach * reach:
+                                    lead[k, i] = j
+    return lead
+
+
+@njit(cache=True)
+def _follow(x, y, p, lead, room, average):
+    """What _pairs gives (kinds 0 and 1) when only the leaders are heard."""
+    n = len(x)
+    move, total = np.zeros((n, 2)), np.zeros(n)
+    for i in range(n):
+        for k in range(len(p)):
+            j, w, first = lead[k, i], 0.0, True
+            if j < 0:
+                continue
+            for m in range(len(p)):              # one particle can lead in several
+                if lead[m, i] == j:
+                    first &= m >= k
+                    w += p[m, i] * p[m, j]
+            if not first:
+                continue
+            dx, dy = x[j] - x[i], y[j] - y[i]
+            dx -= np.round(dx)
+            dy -= np.round(dy)
+            r2 = dx * dx + dy * dy
+            f = w / np.sqrt(r2 + 1e-24) / (1.0 if average else max(r2, room * room))
+            move[i, 0] += f * dx
+            move[i, 1] += f * dy
+            total[i] += abs(w)
+    return move, total
 
 
 @njit(inline='always')
@@ -387,7 +452,7 @@ def _unsorted(x, y, turn, order, angle):
 
 
 def _felt(q, prefs, angle, law, pull, room, reach, max_move=MAX_MOVE,
-          average=False):
+          average=False, softness=EVERYONE):
     """Moves (in spacings) and turns under the electric, gravity or magnet law,
     for particles sorted by grid cell. Returns the order, positions, moves,
     turns and the list of near ones for _push_apart."""
@@ -402,36 +467,46 @@ def _felt(q, prefs, angle, law, pull, room, reach, max_move=MAX_MOVE,
     if law == 'magnet':
         a = angle[order]
         v = np.cos(a), np.sin(a), 0.5 + 0.5 * np.abs(p[0])
-        move, turn, count, ids = _pairs(x, y, *v, 2, *args)
+        move, turn, count, ids = _pairs(x, y, *v, *v, 2, *args)
         w = pull * MAGNET
         move, turn = move * (w * d ** 4), turn * (20 * w * d ** 3)
-    elif average:
+    elif average or softness < EVERYONE:
         if len(p) > 3:
-            raise ValueError('averaging takes at most 3 preferences')
-        v = [p[k] if k < len(p) else np.zeros(n) for k in range(3)]
-        move, total, count, ids = _pairs(x, y, *v, 1, *args)
-        sign = AVERAGE * (pull if law == 'gravity' else -pull)
-        move, turn = move * (sign / np.maximum(total, 1e-12))[:, None], np.zeros(n)
+            raise ValueError('averaging and leaders take at most 3 preferences')
+        lead = _leaders(x, y, p, reach * d, start, g) if softness < EVERYONE else None
+        if softness < HARD:
+            move, total = _follow(x, y, p, lead, args[0], average)
+            count, ids = _lists(x, y, start, g, touch * d, most)
+        else:
+            u = v = p
+            if softness < EVERYONE:              # turn each down, relative to the leader
+                loud = np.exp((p - 1) / softness)
+                u, v = p / np.take_along_axis(loud, np.maximum(lead, 0), 1), p * loud
+            u, v = ([a[k] if k < len(p) else np.zeros(n) for k in range(3)] for a in (u, v))
+            move, total, count, ids = _pairs(x, y, *v, *u, 1 if average else 0, *args)
+        sign = pull if law == 'gravity' else -pull
+        scale = AVERAGE / np.maximum(total, 1e-12)[:, None] if average else d ** 2
+        move, turn = move * sign * scale, np.zeros(n)
     else:
         move = 0.0
         for k in range(0, len(p), 3):            # three preferences at a time
             v = [p[k + m] if k + m < len(p) else np.zeros(n) for m in range(3)]
-            part, turn, count, ids = _pairs(x, y, *v, 0, *args)
+            part, turn, count, ids = _pairs(x, y, *v, *v, 0, *args)
             move = move + part * ((pull if law == 'gravity' else -pull) * d ** 2)
     return order, x, y, move, turn, (x, y, count, ids, touch * d)
 
 
 def moves(pos, prefs, angle, law, pull=PULL, room=ROOM, reach=REACH,
-          bond_reach=BOND_REACH, n_far=N_FAR, average=False):
+          bond_reach=BOND_REACH, n_far=N_FAR, average=False, softness=EVERYONE):
     """What the law asks of each particle: (move in spacings, turn). average
-    is for electric and gravity only."""
+    and softness are for electric and gravity only."""
     n, q = len(pos), _wrapped(pos)
     if law == 'bonds':
         g = max(1, int(np.sqrt(n / 5)))
         return _bonds(q, prefs.astype(np.float64), pull, room, bond_reach, n_far, 1 / np.sqrt(n),
                       *_build_grid(q, g), g), np.zeros(n)
     order, _, _, sorted_move, sorted_turn, _ = _felt(q, prefs, angle, law, pull, room, float(reach),
-                                                        average=average)
+                                                     average=average, softness=softness)
     move, turn = np.empty((n, 2)), np.empty(n)
     move[order], turn[order] = sorted_move, sorted_turn
     return move, turn
@@ -442,7 +517,7 @@ def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None,
     """Advance one step. Returns (new positions, new magnet directions).
     jiggle: size of the random kick each step, in spacings (needs rng).
     max_move: moves longer than this are cut to it, in spacings.
-    who: reach and average, or bond_reach and n_far (see moves)."""
+    who: reach, average and softness, or bond_reach and n_far (see moves)."""
     n = len(pos)
     d = 1 / np.sqrt(n)
     kick = rng.normal(0, jiggle, (n, 2)) if jiggle > 0 else np.empty((0, 2))
@@ -453,7 +528,8 @@ def step(pos, prefs, angle, law, pull=PULL, room=ROOM, jiggle=0.0, rng=None,
     else:
         reach = float(who.get('reach', REACH))
         order, x, y, move, turn, listed = _felt(_wrapped(pos), prefs, angle, law, pull, room, reach,
-                                                 max_move, who.get('average', False))
+                                                 max_move, who.get('average', False),
+                                                 who.get('softness', EVERYONE))
         listed = (x.copy(), y.copy(), *listed[2:])
     _advance(x, y, move, kick, order, d, max_move)
     _push_apart(x, y, room, max_move, listed)

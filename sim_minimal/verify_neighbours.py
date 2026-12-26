@@ -47,13 +47,29 @@ def main():
         a, b = solve.step(a, prefs, n_nbr=21, within=solve.NO_LIMIT), fast.step(b, prefs)
     check('21 nearest and no limit is the original, bit for bit', np.array_equal(a, b))
 
+    # The most different softness settings must meet the rules they stand between
+    a = [forces.moves(pos, prefs, angle, 'gravity', average=True, softness=s, reach=2.6)[0]
+         for s in (1e9, forces.EVERYONE, 0.0, forces.HARD)]
+    check('very soft is everyone', np.abs(a[0] - a[1]).max() < 1e-8)
+    clear = []                                   # leaders well ahead of the runners-up
+    for i in range(sim.N):
+        ids = look(pos, prefs, angle, i, 'gravity', reach=2.6)['ids']
+        top = np.sort(prefs[ids], axis=0)[-2:]
+        clear.append(len(top) == 2 and (top[1] - top[0]).min() > 12 * forces.HARD)
+    gap = np.abs(a[2] - a[3])[clear].max()
+    check('hardly soft is one leader, where the leaders are clear', gap < 0.01,
+          f'(max diff {gap:.0e} spacings, {sum(clear)} particles)')
+
     for law in forces.LAWS:
         x = start
         for _ in range(200):
             x, _ = forces.step(x, prefs, angle, law)
         for sizes in ({}, dict(n_far=60, bond_reach=1.2) if law == 'bonds' else dict(reach=2.0),
                       dict(n_far=3) if law == 'bonds' else dict(reach=20.0),
-                      *([dict(average=True), dict(average=True, reach=3.0)] if law in ('electric', 'gravity') else [])):
+                      *([dict(average=True), dict(average=True, reach=3.0),
+                         *(dict(average=a, softness=s, reach=r) for a in (False, True)
+                           for s, r in ((0.0, 8.0), (0.0, 0.7), (0.01, 8.0), (0.3, 2.6), (1e6, 8.0)))]
+                        if law in ('electric', 'gravity') else [])):
             real = forces.moves(x, prefs, angle, law, **sizes)[0][some]
             gap = np.abs(real - drawn(x, law, **sizes)).max()
             check(f'{law} {sizes or "defaults"}', gap < 1e-9, f'(max diff {gap:.0e})')
