@@ -37,6 +37,9 @@ does; drag its title to move it). The same options as keys:
               match -> softmax
   W           respond in proportion to: own x leader's value -> own value
               -> leader's value -> neither (signs alone)
+  G           hear beyond the crowd: also follow a faint far leader, so that
+              groups react to each other (see far.py)
+  T           colour everyone by their crowd's voice, so a group is one colour
   , / .       softmax temperature tau (halve / double); small = one clear
               leader, large = a blend of all 21 neighbours
   B           pulls: one-sided <-> mutual (both ends of a link move)
@@ -52,7 +55,7 @@ import time
 import moderngl
 import numpy as np
 
-from . import forces, sim, slots, solve
+from . import far, forces, sim, slots, solve
 from .neighbours import look
 from .movestats import MoveStats, MODES, colors_for
 from .panel import Panel, COLUMN
@@ -484,6 +487,8 @@ def main():
                  rule='highest', weigh='both', mutual=False, solve=False, tau=solve.TAU,
                  n_nbr=sim.N_NBR, within=solve.NO_LIMIT, reach=forces.REACH,
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
+                 far=False, far_strength=far.STRENGTH, far_reach=far.REACH,
+                 apart=far.APART, crowd=True, by_crowd=False,
                  near=True, picked=middle(pos), zoom=None, n=n,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
                  max_move=forces.MAX_MOVE, average=False,
@@ -543,6 +548,10 @@ def main():
         elif key == glfw.KEY_L:
             rules = solve.RULES
             state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
+        elif key == glfw.KEY_G:
+            state['far'] = not state['far']
+        elif key == glfw.KEY_T:
+            state['by_crowd'] = not state['by_crowd']
         elif key == glfw.KEY_W:
             weighs = solve.WEIGHS
             state['weigh'] = weighs[(weighs.index(state['weigh']) + 1) % len(weighs)]
@@ -634,6 +643,27 @@ def main():
             'Solved step  [V]', state['solve'],
             "Move to where the leaders will be, not where they are:\n"
             'one linear solve per step. Slower')
+        panel.heading('Beyond the crowd  [G]')
+        state['far'] = panel.checkbox(
+            'Hear far leaders too', state['far'],
+            'In a group larger than the number of nearest, everyone hears only\n'
+            'their own group. This adds one faint far leader per preference, so\n'
+            'groups can react to each other. Try it with "Loudest leads"')
+        if state['far']:
+            state['crowd'] = panel.choice(
+                {True: 'Speak for the crowd', False: 'Speak for oneself'}, state['crowd'],
+                {True: 'Far away, each one stands for the average of those around it.\n'
+                       'Members of a group then respond alike and it moves as one',
+                 False: 'Far away, each one still stands for its own values'})
+            state['far_strength'] = panel.slider_typed(
+                'Strength', state['far_strength'], 0.01, 1.0, 10.0,
+                'Compared with the pull of near leaders', log=True)
+            state['far_reach'] = panel.slider_float(
+                'Hear out to', state['far_reach'], 1.0, 20.0, 'In average spacings')
+            state['apart'] = panel.slider_float(
+                'Keep apart', state['apart'], 0.0, 8.0,
+                'Move away from far leaders closer than this, in average spacings,\n'
+                'so that groups gather without merging. Below 1: off')
 
     def draw_slot_options():
         panel.heading('Slots')
@@ -701,8 +731,10 @@ def main():
         if state['near'] and seen_now:
             s = seen_now[0]
             size = np.linalg.norm(s['pulls'], axis=1)
-            panel.text(f"Particle {state['picked']} sees {len(s['ids'])}, out to "
-                       f"{s['circles'][-1]:.1f} spacings. Lines: the "
+            far_on = state['law'] == 'leader' and state['far']
+            panel.text(f"Particle {state['picked']} sees {len(s['ids']) - 3 * far_on}, out to "
+                       f"{s['circles'][0 if far_on else -1]:.1f} spacings"
+                       f"{', and 3 far leaders' if far_on else ''}. Lines: the "
                        f"{(size > 0.02 * size.max(initial=0)).sum()} that matter most")
 
     def draw_panel(status):
@@ -784,6 +816,11 @@ def main():
                  True: 'Movement'}, state['color_move'],
                 {False: 'Red, green, blue = the three preferences\n(magnets: where each one points)',
                  True: 'Purple = low, yellow = high, by the measure below'})
+            if state['law'] == 'leader' and not state['color_move']:
+                state['by_crowd'] = panel.checkbox(
+                    "By crowd's voice  [T]", state['by_crowd'],
+                    'Mixes in the preferences of the nearest, so that each group\n'
+                    'shows up in one colour, in the trails too')
             if state['law'] == 'slots' and not state['color_move']:
                 state['tint'] = panel.choice(TINTS, state['tint'], {
                     'group': 'One colour per group. White lines: strong bonds, blue: second',
@@ -834,13 +871,17 @@ def main():
         variant = {k: state[k] for k in ('rule', 'weigh', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
         who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds'
                                      else ('reach', 'average', 'softness'))}
+        far_who = dict(strength=state['far_strength'], reach=state['far_reach'], apart=state['apart'])
+        far_on = state['law'] == 'leader' and state['far']
         slotted = state['law'] == 'slots'
         fades = {k: state[k] for k in ('weak', 'weak_reach', 'room')}
         if slotted:
             bonded.slots = slots.slot_counts(prefs, state['ones'], state['second'], state['limit'])
         if state['running']:
             for _ in range(state['render_every']):
-                if state['law'] == 'leader':
+                if far_on:
+                    new_pos = far.step(pos, prefs, state['crowd'], h=h, **far_who, **variant)
+                elif state['law'] == 'leader':
                     new_pos = solve.step(pos, prefs, h=h, **variant)
                 elif slotted:
                     new_pos = bonded.step(pos, jiggle=state['slot_jiggle'], rng=kicks, **fades)
@@ -870,6 +911,9 @@ def main():
             shown = SLOT_COLORS[np.minimum(bonded.slots[0], 4) - 1]
         elif slotted:
             shown = label_colors(levels_now[0][list(TINTS).index(state['tint'])])
+        elif state['law'] == 'leader' and state['by_crowd']:
+            voice = far.voices(pos, prefs, True, state['n_nbr'], state['within'])[:, :3]
+            shown = np.clip(0.5 + 0.8 * voice, 0.05, 1).astype(np.float32)
         if shown is not colors or recoloured:  # or back again
             vbo_col.write(shown.tobytes())
             recoloured = shown is not colors
@@ -887,8 +931,10 @@ def main():
         seen_now.clear()
         if state['near'] or state['view'] == 'closeup':
             i = state['picked']
+            heard = dict(far_who, voice=far.voices(pos, prefs, state['crowd'], state['n_nbr'],
+                                                   state['within'])) if far_on else None
             seen = bonded.look(pos, i, **fades) if slotted else look(
-                pos, prefs, angle, i, state['law'], h=h,
+                pos, prefs, angle, i, state['law'], h=h, far=heard,
                 **{k: state[k] for k in ('rule', 'weigh', 'tau', 'n_nbr', 'within', 'pull',
                                          'room', 'reach', 'bond_reach', 'n_far', 'average', 'softness')})
             seen_now.append(seen)
@@ -977,6 +1023,8 @@ def main():
         status = "running" if state['running'] else "paused"
         rule = (solve.describe(**variant) if state['law'] == 'leader' else
                 f"{LAWS[state['law']]}, jiggle {state['slot_jiggle' if slotted else 'jiggle']:.3g}")
+        if far_on:
+            rule += f", far leaders x{state['far_strength']:.2g}" + (' for the crowd' if state['crowd'] else '')
         if state['average'] and state['law'] in ('electric', 'gravity'):
             rule += ', averaged directions'
         if state['softness'] < forces.EVERYONE and state['law'] in ('electric', 'gravity'):

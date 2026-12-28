@@ -146,6 +146,20 @@ def _links_softmax(q, prefs, start, order, g, n_nbr, limit, tau, weigh):
     return lead, w
 
 
+def grid(pos, n_nbr=N_NBR, within=NO_LIMIT):
+    """Wrapped positions, grid cells per side, neighbour count and distance
+    limit (as a fraction of the square) for fast._knn."""
+    q = pos % 1.0
+    q[q >= 1.0] = 0.0
+    n = len(q)
+    n_nbr = min(int(n_nbr), n - 1)
+    g = fast.cells(n)
+    if n_nbr != N_NBR:               # as many per cell as usual, and odd,
+        g = max(3, int(np.sqrt(n / (n_nbr / 4)))) // 2 * 2 - 1   # to reach all round
+        g = min(max(g, 3), 101)
+    return q, g, n_nbr, within / np.sqrt(n) if within < NO_LIMIT else np.inf
+
+
 def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT,
           weigh='both'):
     """Who each particle responds to, and how strongly (+ toward, - away).
@@ -155,15 +169,7 @@ def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT,
     if weigh not in WEIGHS:
         raise ValueError(f"weigh must be one of {WEIGHS}, got {weigh!r}")
     weigh = WEIGHS.index(weigh)
-    q = pos % 1.0
-    q[q >= 1.0] = 0.0
-    n = len(q)
-    n_nbr = min(int(n_nbr), n - 1)
-    g = fast.cells(n)
-    if n_nbr != N_NBR:               # as many per cell as usual, and odd,
-        g = max(3, int(np.sqrt(n / (n_nbr / 4)))) // 2 * 2 - 1   # to reach all round
-        g = min(max(g, 3), 101)
-    limit = within / np.sqrt(n) if within < NO_LIMIT else np.inf
+    q, g, n_nbr, limit = grid(pos, n_nbr, within)
     start, order = fast._build_grid(q, g)
     if rule == 'softmax':
         if not tau > 0:

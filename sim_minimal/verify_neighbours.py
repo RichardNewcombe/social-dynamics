@@ -9,7 +9,9 @@ import sys
 
 import numpy as np
 
-from . import fast, forces, sim, solve
+from scipy.spatial import cKDTree
+
+from . import far, fast, forces, sim, solve
 from .neighbours import look
 
 
@@ -41,6 +43,25 @@ def main():
             # the last place can go either way, so allow a couple
             check(f'follow the leader, {rule} {sizes or "defaults"}', (gap > 1e-7).sum() <= 2,
                   f'({(gap > 1e-7).sum()} of {len(some)} differ, median {np.median(gap):.0e})')
+    for start_at in (start, pos):
+        near = cKDTree(start_at % 1.0, boxsize=1.0).query(start_at % 1.0, k=22)[1]
+        crowd = prefs.astype(float)[near].sum(1) / 22
+        gap = np.abs(far.voices(start_at, prefs) - crowd).max(1)
+        check('crowd voices', (gap > 1e-12).sum() <= 4, f'({(gap > 1e-12).sum()} differ: ties)')
+    for rule in ('highest', 'loudest'):
+        for weigh in solve.WEIGHS:
+            for voice, kind in ((far.voices(pos, prefs), 'crowd'), (far.voices(pos, prefs, False), 'own')):
+                for sizes in (dict(strength=0.1, reach=8.0, apart=3.0), dict(strength=1.0, reach=20.0, apart=0.0)):
+                    lead, w = solve.links(pos, prefs, rule, weigh=weigh)
+                    real = (solve.move_direct(pos, lead, w, False)
+                            + far.move(pos, voice, rule == 'loudest', weigh, **sizes))[some] / d
+                    gap = np.abs(real - drawn(pos, 'leader', rule=rule, weigh=weigh,
+                                              far=dict(voice=voice, **sizes))).max(1)
+                    check(f'far leaders, {rule}, {weigh}, {kind} voice, reach {sizes["reach"]:.0f}',
+                          (gap > 1e-7).sum() <= 2, f'({(gap > 1e-7).sum()} of {len(some)} differ)')
+    a = far.step(pos, prefs, strength=0.0, rule='loudest') - solve.step(pos, prefs, 'loudest')
+    check('strength 0 changes nothing', np.abs(a - np.round(a)).max() < 1e-15)
+
     new = solve.step(pos, prefs, n_nbr=20)
     check('changing the count changes the motion', not np.array_equal(new, fast.step(pos, prefs)))
     a, b = pos, pos

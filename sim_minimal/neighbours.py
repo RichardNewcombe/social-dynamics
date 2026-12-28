@@ -9,18 +9,22 @@ particle spacings (1 / sqrt(N)).
 import numpy as np
 
 from . import forces, solve
+from .far import DIGITS, TOGETHER
 from .sim import N_NBR, STEP_SIZE
 
 
 def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
          within=solve.NO_LIMIT, pull=forces.PULL, room=forces.ROOM, reach=forces.REACH,
          bond_reach=forces.BOND_REACH, n_far=forces.N_FAR, h=STEP_SIZE,
-         average=False, softness=forces.EVERYONE, weigh='both'):
+         average=False, softness=forces.EVERYONE, weigh='both',
+         far=None):
     """Returns a dict:
         ids      the particles i sees, nearest first
         offsets  where they are, from i
         pulls    the move each one asks of i ((0, 0) if i ignores it)
         circles  radii of the neighbourhood's edges
+    far: for law 'leader', dict(voice=..., strength, reach, apart) as in far.py;
+    its leaders come last in ids, and its reach last in circles.
     law 'leader' is the original simulation, with step size h. Mutual pulls and the solved step
     act after this and are not included."""
     n, d = len(pos), 1 / np.sqrt(len(pos))
@@ -50,6 +54,19 @@ def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
                 lead = (np.abs(v) if rule == 'loudest' else v).argmax()
                 w[lead] += mine * say[lead]
         w *= h / d
+        if far:
+            v, away = far['voice'], []
+            heard = order[dist[order] <= far['reach']]
+            for k in range(p.shape[1] if len(heard) else 0):
+                loud = np.abs(v[heard, k]) if rule == 'loudest' else v[heard, k]
+                j = heard[np.round(loud, DIGITS).argmax()]
+                mine = v[i, k] if weigh in ('both', 'own') else np.sign(v[i, k])
+                say = v[j, k] if weigh in ('both', 'leader') else np.sign(v[j, k])
+                pull = far['strength'] * h / d * mine * say * (dist[j] > TOGETHER)
+                away.append((j, -abs(pull) if dist[j] < far['apart'] else pull))
+            ids = np.append(ids, [j for j, _ in away]).astype(int)
+            w = np.append(w, [f for _, f in away])
+            circles.append(far['reach'])
     elif law == 'bonds':
         near = order[dist[order] < bond_reach]
         far = order[len(near):len(near) + n_far]

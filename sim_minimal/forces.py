@@ -171,8 +171,9 @@ def _pairs(x, y, v0, v1, v2, u0, u1, u2, kind, room, reach, start, g, touch, mos
 @njit(parallel=True, cache=True)
 def _leaders(x, y, p, reach, start, g):
     """For each preference k and particle i (sorted by grid cell), who within
-    reach has the highest value: ids (K, N), -1 if there is nobody."""
-    lead = np.full(p.shape, -1)
+    reach has the highest value (the nearest, if several do): ids (K, N), -1 if
+    there is nobody."""
+    lead, away = np.full(p.shape, -1), np.full(p.shape, np.inf)
     w = 1 / g
     rings = min(int(np.ceil(reach * g)), (g - 1) // 2)
     for cy in prange(g):
@@ -187,13 +188,15 @@ def _leaders(x, y, p, reach, start, g):
                         cell = ((cy + oy) % g) * g + (cx + ox) % g
                         for j in range(start[cell], start[cell + 1]):
                             for k in range(len(p)):
-                                if j == i or (lead[k, i] >= 0 and p[k, j] <= p[k, lead[k, i]]):
+                                if j == i or (lead[k, i] >= 0 and p[k, j] < p[k, lead[k, i]]):
                                     continue
                                 dx, dy = x[j] - x[i], y[j] - y[i]
                                 dx -= np.round(dx)
                                 dy -= np.round(dy)
-                                if dx * dx + dy * dy <= reach * reach:
-                                    lead[k, i] = j
+                                r2 = dx * dx + dy * dy
+                                if r2 <= reach * reach and (lead[k, i] < 0 or r2 < away[k, i]
+                                                            or p[k, j] > p[k, lead[k, i]]):
+                                    lead[k, i], away[k, i] = j, r2
     return lead
 
 
