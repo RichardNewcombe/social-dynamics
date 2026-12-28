@@ -15,7 +15,7 @@ from .sim import N_NBR, STEP_SIZE
 def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
          within=solve.NO_LIMIT, pull=forces.PULL, room=forces.ROOM, reach=forces.REACH,
          bond_reach=forces.BOND_REACH, n_far=forces.N_FAR, h=STEP_SIZE,
-         average=False, softness=forces.EVERYONE):
+         average=False, softness=forces.EVERYONE, weigh='both'):
     """Returns a dict:
         ids      the particles i sees, nearest first
         offsets  where they are, from i
@@ -38,14 +38,17 @@ def look(pos, prefs, angle, i, law, rule='highest', tau=solve.TAU, n_nbr=N_NBR,
         w = np.zeros(len(ids))
         for k in range(p.shape[1] if len(ids) else 0):
             v = p[ids, k]
+            mine = p[i, k] if weigh in ('both', 'own') else np.sign(p[i, k])
+            say = v if weigh in ('both', 'leader') else np.sign(v)
             if rule == 'softmax':
                 e = np.exp((v - v.max()) / tau)
-                w += p[i, k] * e / e.sum() * v
+                w += e / e.sum() * mine * say
             elif rule == 'bestworst':
-                w[(p[i, k] * v).argmax()] += (p[i, k] * v).max()
-                w[(p[i, k] * v).argmin()] += (p[i, k] * v).min()
+                for lead in (p[i, k] * v).argmax(), (p[i, k] * v).argmin():
+                    w[lead] += mine * say[lead]
             else:
-                w[v.argmax()] += p[i, k] * v.max()
+                lead = (np.abs(v) if rule == 'loudest' else v).argmax()
+                w[lead] += mine * say[lead]
         w *= h / d
     elif law == 'bonds':
         near = order[dist[order] < bond_reach]

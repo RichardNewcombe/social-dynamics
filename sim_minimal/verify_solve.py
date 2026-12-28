@@ -18,7 +18,7 @@ from . import sim, fast, solve
 from .sim import K, N_NBR
 
 
-def numpy_links(pos, prefs, rule):
+def numpy_links(pos, prefs, rule, weigh='both'):
     """Leaders and weights by brute force, and which particles have a clear
     21st neighbour (not tied with the 22nd, so the neighbour set is unique)."""
     q = pos % 1.0
@@ -30,19 +30,23 @@ def numpy_links(pos, prefs, rule):
     edge = np.sqrt(np.take_along_axis(d2, order[:, N_NBR - 1:N_NBR + 1], 1))
     clear = edge[:, 1] - edge[:, 0] > 1e-12
     nbrs = order[:, :N_NBR]
-    if rule == 'highest':
-        lead = np.take_along_axis(nbrs, prefs[nbrs].argmax(1), 1)
-        return lead, (prefs * prefs[lead, np.arange(K)]).astype(np.float64), clear
+    me, say = ((np.sign(prefs) if weigh in signs else prefs)
+               for signs in (('leader', 'signs'), ('own', 'signs')))
+    if rule in ('highest', 'loudest'):
+        size = np.abs(prefs) if rule == 'loudest' else prefs
+        lead = np.take_along_axis(nbrs, size[nbrs].argmax(1), 1)
+        return lead, (me * say[lead, np.arange(K)]).astype(np.float64), clear
+    me, say = me.astype(np.float64), say.astype(np.float64)
     p = prefs.astype(np.float64)
     if rule == 'softmax':
         lead = np.sort(nbrs, 1)
         e = np.exp((p[lead] - p[lead].max(1, keepdims=True)) / solve.TAU)
-        return lead, (p[:, None] * e / e.sum(1, keepdims=True) * p[lead]).sum(-1), clear
+        return lead, (me[:, None] * e / e.sum(1, keepdims=True) * say[lead]).sum(-1), clear
     prod = p[:, None] * p[nbrs]
     lead = np.concatenate([np.take_along_axis(nbrs, prod.argmax(1), 1),
                            np.take_along_axis(nbrs, prod.argmin(1), 1)], 1)
     k = np.tile(np.arange(K), 2)
-    return lead, p[:, k] * p[lead, k], clear
+    return lead, me[:, k] * say[lead, k], clear
 
 
 def main(steps=300):
@@ -75,6 +79,16 @@ def main(steps=300):
     err = np.abs(d - np.round(d))[sharp].max()
     check(f'softmax at tau {tau:g} agrees with fast.step', err < 1e-9 and sharp.mean() > 0.9,
           f'(max diff {err:.1e}, {(~sharp).sum()} of {len(sharp)} skipped: near ties)')
+
+    for rule in solve.RULES:
+        for weigh in solve.WEIGHS[1:]:
+            lead, w = solve.links(a, prefs, rule, weigh=weigh)
+            l2, w2, good = numpy_links(a, prefs, rule, weigh)
+            if rule == 'softmax':                 # neighbour order is arbitrary
+                by_id = np.argsort(lead, 1)
+                lead, w = np.take_along_axis(lead, by_id, 1), np.take_along_axis(w, by_id, 1)
+            check(f'{rule}, weighed by {weigh}: links match NumPy',
+                  np.array_equal(lead[good], l2[good]) and np.abs(w - w2)[good].max() < 1e-12)
 
     for rule in solve.RULES:
         for mutual in (False, True):

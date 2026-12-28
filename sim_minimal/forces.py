@@ -26,8 +26,9 @@ Unlike the original's softmax, these are not made to add up to 1.
 
 In every law particles take up space: after each move, any closer than `room`
 are pushed apart. Pairs pull equally on each other, except in the far part of
-'bonds', when averaging and when following leaders. Who is felt: everyone within `reach`, or for 'bonds' everyone within
-`bond_reach` plus the `n_far` nearest beyond it.
+'bonds', when averaging and when following leaders. Who is felt: everyone
+within `reach`, or for 'bonds' everyone within `bond_reach` plus the `n_far`
+nearest beyond it.
 """
 
 import numpy as np

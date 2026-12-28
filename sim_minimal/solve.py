@@ -1,13 +1,20 @@
 """
-Optional variants of the sim_minimal step. Three independent switches:
+Optional variants of the sim_minimal step. Independent switches:
 
   rule    'highest'    leader in each dim = neighbour with the highest value
                        (the original rule; repulsive when the signs differ)
+          'loudest'    leader = neighbour with the strongest value, + or -, so
+                       strongly negative ones are heard too
           'bestworst'  in each dim, move toward the best match and away from
                        the worst match (largest / smallest own * other product)
           'softmax'    a smooth 'highest': in each dim every neighbour leads by
                        its share exp(value / tau) / sum over the neighbours.
                        tau -> 0 gives 'highest' back; larger tau blends more
+  weigh   'both'       respond by own * leader's value (original)
+          'own'        by own value * leader's sign: how much I care
+          'leader'     by own sign * leader's value: how loud they are
+          'signs'      by the signs alone, everyone at full strength
+                       Toward or away is the same in all four
   mutual  False        only the follower moves (original)
           True         the leader is pulled back equally, so net momentum is 0
                        and pulls inside a cluster cancel
@@ -20,7 +27,7 @@ only the ones `within` that many particle spacings (1 / sqrt(N)).
 
 With everything at its default, step() is fast.step(), bit for bit.
 
-Energy: H = sum over links of w * distance, w = own pref * leader's pref.
+Energy: H = sum over links of w * distance, w = the response (see weigh).
 With links held fixed, mutual + solve never raises H (up to the small distance
 floor). The solve treats attraction (w > 0, convex) implicitly and repulsion
 (w < 0, no minimum) as a fixed push from current positions; putting repulsion
@@ -35,18 +42,33 @@ from scipy.sparse.linalg import splu
 from . import fast
 from .sim import K, N_NBR, STEP_SIZE
 
-RULES = ('highest', 'bestworst', 'softmax')
+RULES = ('highest', 'loudest', 'bestworst', 'softmax')
+WEIGHS = ('both', 'own', 'leader', 'signs')
 TAU = 0.3          # default softmax temperature, in units of preference value
 N_REFINE = 2       # passes refreshing the link distances inside one solve
 NO_LIMIT = 20.0    # `within` at or above this means any distance
 MIN_DIST = 1e-5    # floor on link distance inside the solve
 
 
+@njit(inline='always')
+def _respond(own, other, weigh):
+    """Response to a leader; weigh is a place in WEIGHS."""
+    if weigh == 1:
+        return own * np.sign(other)
+    if weigh == 2:
+        return np.sign(own) * other
+    if weigh == 3:
+        return np.sign(own) * np.sign(other)
+    return own * other
+
+
 @njit(parallel=True, cache=True)
-def _links(q, prefs, start, order, g, n_nbr, limit, bestworst):
+def _links(q, prefs, start, order, g, n_nbr, limit, rule, weigh):
     """Leaders (N, L) and link weights (N, L); L = K, or 2K for 'bestworst'.
+    rule and weigh are places in RULES and WEIGHS.
     A particle with nobody within `limit` leads itself, with weight 0."""
     n, k_dims = prefs.shape
+    loudest, bestworst = rule == 1, rule == 2
     n_links = 2 * k_dims if bestworst else k_dims
     lead = np.empty((n, n_links), np.int64)
     w = np.zeros((n, n_links))
@@ -72,23 +94,25 @@ def _links(q, prefs, start, order, g, n_nbr, limit, bestworst):
                             hi, jhi = v, bi[m]
                         if v < lo:
                             lo, jlo = v, bi[m]
-                    lead[i, k], w[i, k] = jhi, hi
-                    lead[i, k_dims + k], w[i, k_dims + k] = jlo, lo
+                    lead[i, k], lead[i, k_dims + k] = jhi, jlo
+                    w[i, k] = _respond(own, np.float64(prefs[jhi, k]), weigh)
+                    w[i, k_dims + k] = _respond(own, np.float64(prefs[jlo, k]), weigh)
                 else:
                     b = bi[0]
                     for m in range(1, seen):
-                        if prefs[bi[m], k] > prefs[b, k]:
+                        if (abs(prefs[bi[m], k]) > abs(prefs[b, k]) if loudest
+                                else prefs[bi[m], k] > prefs[b, k]):
                             b = bi[m]
                     lead[i, k] = b
-                    w[i, k] = np.float64(prefs[i, k] * prefs[b, k])
+                    w[i, k] = np.float64(_respond(prefs[i, k], prefs[b, k], weigh))
     return lead, w
 
 
 @njit(parallel=True, cache=True)
-def _links_softmax(q, prefs, start, order, g, n_nbr, limit, tau):
+def _links_softmax(q, prefs, start, order, g, n_nbr, limit, tau, weigh):
     """Every neighbour is a leader: ids (N, n_nbr) and weights (N, n_nbr).
 
-        w_ij = sum_k  prefs[i, k] * share_ijk * prefs[j, k]
+        w_ij = sum_k  share_ijk * response(prefs[i, k], prefs[j, k])
 
     The dims are summed because they all pull along the same line i -> j.
     """
@@ -118,15 +142,19 @@ def _links_softmax(q, prefs, start, order, g, n_nbr, limit, tau):
                     total += share[m]
                 own = np.float64(prefs[i, k])
                 for m in range(seen):
-                    w[i, m] += own * share[m] / total * np.float64(prefs[bi[m], k])
+                    w[i, m] += share[m] / total * _respond(own, np.float64(prefs[bi[m], k]), weigh)
     return lead, w
 
 
-def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT):
+def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT,
+          weigh='both'):
     """Who each particle responds to, and how strongly (+ toward, - away).
     tau is only used by the 'softmax' rule."""
     if rule not in RULES:
         raise ValueError(f"rule must be one of {RULES}, got {rule!r}")
+    if weigh not in WEIGHS:
+        raise ValueError(f"weigh must be one of {WEIGHS}, got {weigh!r}")
+    weigh = WEIGHS.index(weigh)
     q = pos % 1.0
     q[q >= 1.0] = 0.0
     n = len(q)
@@ -140,8 +168,8 @@ def links(pos, prefs, rule='highest', tau=TAU, n_nbr=N_NBR, within=NO_LIMIT):
     if rule == 'softmax':
         if not tau > 0:
             raise ValueError(f"tau must be positive, got {tau!r}")
-        return _links_softmax(q, prefs, start, order, g, n_nbr, limit, float(tau))
-    return _links(q, prefs, start, order, g, n_nbr, limit, rule == 'bestworst')
+        return _links_softmax(q, prefs, start, order, g, n_nbr, limit, float(tau), weigh)
+    return _links(q, prefs, start, order, g, n_nbr, limit, RULES.index(rule), weigh)
 
 
 def offsets(pos, lead):
@@ -205,21 +233,23 @@ def move_solved(pos, lead, w, mutual, h=STEP_SIZE):
 
 
 def step(pos, prefs, rule='highest', mutual=False, solve=False, tau=TAU,
-         n_nbr=N_NBR, within=NO_LIMIT, h=STEP_SIZE):
+         n_nbr=N_NBR, within=NO_LIMIT, h=STEP_SIZE, weigh='both'):
     """Advance one step; returns new positions."""
-    if (rule == 'highest' and not mutual and not solve
+    if (rule == 'highest' and weigh == 'both' and not mutual and not solve
             and n_nbr == N_NBR and within >= NO_LIMIT):
         return fast.step(pos, prefs, h)
-    lead, w = links(pos, prefs, rule, tau, n_nbr, within)
+    lead, w = links(pos, prefs, rule, tau, n_nbr, within, weigh)
     move = move_solved if solve else move_direct
     return (pos + move(pos, lead, w, mutual, h)) % 1.0
 
 
 def describe(rule='highest', mutual=False, solve=False, tau=TAU,
-             n_nbr=N_NBR, within=NO_LIMIT):
-    name = {'highest': 'highest value', 'bestworst': 'best/worst match',
+             n_nbr=N_NBR, within=NO_LIMIT, weigh='both'):
+    name = {'highest': 'highest value', 'loudest': 'loudest', 'bestworst': 'best/worst match',
             'softmax': f'softmax tau {tau:.3g}'}[rule]
-    return ', '.join((name,
+    how = {'both': (), 'own': ('by own strength',), 'leader': ("by leader's voice",),
+           'signs': ('by signs alone',)}[weigh]
+    return ', '.join((name, *how,
                       'mutual' if mutual else 'one-sided',
                       'solved' if solve else 'direct')
                      + ((f'{n_nbr} nearest',) if n_nbr != N_NBR else ())

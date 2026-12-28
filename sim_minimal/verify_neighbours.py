@@ -32,7 +32,8 @@ def main():
         return np.array([look(x, prefs, angle, i, law, **sizes)['pulls'].sum(0) for i in some])
 
     for rule in solve.RULES:
-        for sizes in ({}, dict(n_nbr=5), dict(n_nbr=100), dict(n_nbr=60, within=1.5), dict(within=0.05)):
+        for sizes in ({}, dict(n_nbr=5), dict(n_nbr=100), dict(n_nbr=60, within=1.5), dict(within=0.05),
+                      dict(weigh='own'), dict(weigh='leader'), dict(weigh='signs')):
             lead, w = solve.links(pos, prefs, rule, **sizes)
             real = solve.move_direct(pos, lead, w, False)[some] / d
             gap = np.abs(real - drawn(pos, 'leader', rule=rule, **sizes)).max(1)

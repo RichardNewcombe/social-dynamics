@@ -33,12 +33,15 @@ does; drag its title to move it). The same options as keys:
               ratios, so 20,000 is a larger piece of the same world
   J           jiggle: off -> 0.01 -> 0.02 -> 0.04 (not for follow the leader)
               the keys below belong to follow the leader only
-  L           rule: highest value leads -> best / worst match -> softmax
+  L           rule: highest value leads -> loudest, + or - -> best / worst
+              match -> softmax
+  W           respond in proportion to: own x leader's value -> own value
+              -> leader's value -> neither (signs alone)
   , / .       softmax temperature tau (halve / double); small = one clear
               leader, large = a blend of all 21 neighbours
   B           pulls: one-sided <-> mutual (both ends of a link move)
   V           step: direct <-> solved (anticipates the leaders' own moves)
-              L, B and V take effect at once and can be combined (see solve.py)
+              L, W, B and V take effect at once and can be combined (see solve.py)
   O           3D auto-rotate on/off (drag in the right panel to rotate)
   Axes are labelled +p0/-p0 etc. at each end (p0 red, p1 green, p2 blue)
 Window title shows the rule, step count, speed and the colour scale.
@@ -478,7 +481,7 @@ def main():
 
     state = dict(running=True, render_every=1, reset=False, view='trails',
                  color_move=False, mode=0, rotate=True,
-                 rule='highest', mutual=False, solve=False, tau=solve.TAU,
+                 rule='highest', weigh='both', mutual=False, solve=False, tau=solve.TAU,
                  n_nbr=sim.N_NBR, within=solve.NO_LIMIT, reach=forces.REACH,
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
                  near=True, picked=middle(pos), zoom=None, n=n,
@@ -540,6 +543,9 @@ def main():
         elif key == glfw.KEY_L:
             rules = solve.RULES
             state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
+        elif key == glfw.KEY_W:
+            weighs = solve.WEIGHS
+            state['weigh'] = weighs[(weighs.index(state['weigh']) + 1) % len(weighs)]
         elif key == glfw.KEY_COMMA:
             state['tau'] = max(TAU_RANGE[0], state['tau'] / 2)
         elif key == glfw.KEY_PERIOD:
@@ -593,11 +599,15 @@ def main():
     def draw_leader_options():
         panel.heading('Rule  [L]')
         state['rule'] = panel.choice(
-            {'highest': 'Highest value leads', 'bestworst': 'Best and worst match',
+            {'highest': 'Highest value leads', 'loudest': 'Loudest leads, + or -',
+             'bestworst': 'Best and worst match',
              'softmax': 'Softmax (smooth highest value)'},
             state['rule'],
             {'highest': 'The original: in each preference, respond to the neighbour\n'
                         'with the highest value (toward it if signs match, else away)',
+             'loudest': 'In each preference, respond to the neighbour with the\n'
+                        'strongest value of either sign, so strong negative voices\n'
+                        'are heard too',
              'bestworst': 'In each preference, move toward the best match and\n'
                           'away from the worst match',
              'softmax': 'In each preference every neighbour leads a little, the\n'
@@ -607,6 +617,16 @@ def main():
                 'Tau  [ , / . ]', state['tau'], *TAU_RANGE,
                 'Small: close to one leader, the original rule.\n'
                 'Large: a blend of all 21 neighbours', log=True)
+        panel.text('Respond in proportion to  [W]')
+        state['weigh'] = panel.choice(
+            {'both': 'Own x leader (original)', 'own': 'Own strength only',
+             'leader': "Leader's voice only", 'signs': 'Neither: signs alone'},
+            state['weigh'],
+            {'both': 'Own value times the leader\'s value',
+             'own': 'How much I care: own value, and only the sign of the leader',
+             'leader': 'How loud they are: the leader\'s value, and only my own sign',
+             'signs': 'Everyone at full strength. In all four, same signs attract\n'
+                      'and opposite signs repel'})
         state['mutual'] = panel.checkbox(
             'Mutual pulls  [B]', state['mutual'],
             'Both ends of a link move. Off: only the follower moves')
@@ -811,7 +831,7 @@ def main():
         # into trail2, splat on top, swap); only presenting to the screen is
         # skipped for render_every > 1, so it all looks the same at any speed.
         h = sim.STEP_SIZE * np.sqrt(sim.N / len(pos)) if len(pos) != sim.N else sim.STEP_SIZE
-        variant = {k: state[k] for k in ('rule', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
+        variant = {k: state[k] for k in ('rule', 'weigh', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
         who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds'
                                      else ('reach', 'average', 'softness'))}
         slotted = state['law'] == 'slots'
@@ -869,7 +889,7 @@ def main():
             i = state['picked']
             seen = bonded.look(pos, i, **fades) if slotted else look(
                 pos, prefs, angle, i, state['law'], h=h,
-                **{k: state[k] for k in ('rule', 'tau', 'n_nbr', 'within', 'pull',
+                **{k: state[k] for k in ('rule', 'weigh', 'tau', 'n_nbr', 'within', 'pull',
                                          'room', 'reach', 'bond_reach', 'n_far', 'average', 'softness')})
             seen_now.append(seen)
             verts, n_lines, n_marks = overlay(seen, shown, i, spacing)
