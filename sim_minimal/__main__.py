@@ -19,6 +19,7 @@ does; drag its title to move it). The same options as keys:
               blue line = pulls the picked one closer, orange = pushes it away
   - / =       smaller / larger neighbourhood (each law has its own measure)
   P           right panel: trails -> neighbourhood close-up -> 3D preferences
+              -> traces (when they are on)
   C           left panel colours: preferences <-> movement measure
   M           movement measure: spread / confinement / speed
   [ / ]       movement window W (halve / double, in steps)
@@ -37,8 +38,8 @@ does; drag its title to move it). The same options as keys:
               match -> softmax
   W           respond in proportion to: own x leader's value -> own value
               -> leader's value -> neither (signs alone)
-  G           hear beyond the crowd: also follow a faint far leader, so that
-              groups react to each other (see far.py)
+  G           hear beyond the crowd, so that groups react to each other: off ->
+              far leaders (far.py) -> traces people leave behind (traces.py)
   T           colour everyone by their crowd's voice, so a group is one colour
   , / .       softmax temperature tau (halve / double); small = one clear
               leader, large = a blend of all 21 neighbours
@@ -55,7 +56,7 @@ import time
 import moderngl
 import numpy as np
 
-from . import far, forces, sim, slots, solve
+from . import far, forces, sim, slots, solve, traces
 from .neighbours import look
 from .movestats import MoveStats, MODES, colors_for
 from .panel import Panel, COLUMN
@@ -67,7 +68,8 @@ COUNTS = sim.N, 10 * sim.N
 PREF_POINT_SIZE = 6.0
 TAU_RANGE = 0.005, 2.0
 SOFTNESS = 0.01, 10.0         # the slider's ends stand for one leader and everyone
-VIEWS = 'trails', 'closeup', 'prefs'
+VIEWS = 'trails', 'closeup', 'prefs', 'traces'
+FAR = {False: 'Off (original)', 'people': 'Far leaders, as they are now', 'traces': 'Traces people leave behind'}
 TINTS = {'group': 'Group (strong bonds)', 'unit': 'Unit (either bond)',
          'cluster': 'Cluster (touching)', 'slots': 'Number of slots'}
 TOWARD, AWAY = (0.35, 0.75, 1.0), (1.0, 0.55, 0.15)     # line colours
@@ -487,8 +489,9 @@ def main():
                  rule='highest', weigh='both', mutual=False, solve=False, tau=solve.TAU,
                  n_nbr=sim.N_NBR, within=solve.NO_LIMIT, reach=forces.REACH,
                  bond_reach=forces.BOND_REACH, n_far=forces.N_FAR,
-                 far=False, far_strength=far.STRENGTH, far_reach=far.REACH,
+                 far=False, far_strength=far.STRENGTH, trace_strength=traces.STRENGTH, far_reach=far.REACH,
                  apart=far.APART, crowd=True, by_crowd=False,
+                 lasts=traces.LASTS, skip=True,
                  near=True, picked=middle(pos), zoom=None, n=n,
                  law=law, pull=forces.PULL, room=forces.ROOM, jiggle=0.0,
                  max_move=forces.MAX_MOVE, average=False,
@@ -515,7 +518,8 @@ def main():
         elif key == glfw.KEY_DOWN:
             state['render_every'] = max(1, state['render_every'] - 1)
         elif key == glfw.KEY_P:
-            state['view'] = VIEWS[(VIEWS.index(state['view']) + 1) % len(VIEWS)]
+            views = VIEWS if state['far'] == 'traces' and state['law'] == 'leader' else VIEWS[:3]
+            state['view'] = views[(VIEWS.index(state['view']) + 1) % len(views)]
         elif key == glfw.KEY_N:
             state['near'] = not state['near']
         elif key in (glfw.KEY_MINUS, glfw.KEY_EQUAL):
@@ -549,7 +553,7 @@ def main():
             rules = solve.RULES
             state['rule'] = rules[(rules.index(state['rule']) + 1) % len(rules)]
         elif key == glfw.KEY_G:
-            state['far'] = not state['far']
+            state['far'] = list(FAR)[(list(FAR).index(state['far']) + 1) % len(FAR)]
         elif key == glfw.KEY_T:
             state['by_crowd'] = not state['by_crowd']
         elif key == glfw.KEY_W:
@@ -644,19 +648,22 @@ def main():
             "Move to where the leaders will be, not where they are:\n"
             'one linear solve per step. Slower')
         panel.heading('Beyond the crowd  [G]')
-        state['far'] = panel.checkbox(
-            'Hear far leaders too', state['far'],
-            'In a group larger than the number of nearest, everyone hears only\n'
-            'their own group. This adds one faint far leader per preference, so\n'
-            'groups can react to each other. Try it with "Loudest leads"')
+        state['far'] = panel.choice(FAR, state['far'], {
+            False: 'In a group larger than the number of nearest, everyone hears only\n'
+                   'their own group, so groups cannot react to each other',
+            'people': 'Also follow one faint far leader per preference. Groups gather,\n'
+                      'and slowly merge. Try it with "Loudest leads"',
+            'traces': 'Everyone leaves fading traces of what they stand for; follow the\n'
+                      'loudest place farther off. Groups gather and mostly stay apart'})
         if state['far']:
             state['crowd'] = panel.choice(
                 {True: 'Speak for the crowd', False: 'Speak for oneself'}, state['crowd'],
                 {True: 'Far away, each one stands for the average of those around it.\n'
                        'Members of a group then respond alike and it moves as one',
                  False: 'Far away, each one still stands for its own values'})
-            state['far_strength'] = panel.slider_typed(
-                'Strength', state['far_strength'], 0.01, 1.0, 10.0,
+            how = 'trace_strength' if state['far'] == 'traces' else 'far_strength'
+            state[how] = panel.slider_typed(
+                'Strength', state[how], 0.01, 1.0, 10.0,
                 'Compared with the pull of near leaders', log=True)
             state['far_reach'] = panel.slider_float(
                 'Hear out to', state['far_reach'], 1.0, 20.0, 'In average spacings')
@@ -664,6 +671,14 @@ def main():
                 'Keep apart', state['apart'], 0.0, 8.0,
                 'Move away from far leaders closer than this, in average spacings,\n'
                 'so that groups gather without merging. Below 1: off')
+            if state['far'] == 'traces':
+                state['lasts'] = panel.slider(
+                    'Traces last', state['lasts'], 1, 20000,
+                    'Steps until a trace has faded to a third. Longer: groups stay\n'
+                    'apart better and move less', log=True)
+                state['skip'] = panel.checkbox(
+                    'Skip places I have been', state['skip'],
+                    'Off: groups partly follow their own trail, and slow down')
 
     def draw_slot_options():
         panel.heading('Slots')
@@ -732,9 +747,10 @@ def main():
             s = seen_now[0]
             size = np.linalg.norm(s['pulls'], axis=1)
             far_on = state['law'] == 'leader' and state['far']
-            panel.text(f"Particle {state['picked']} sees {len(s['ids']) - 3 * far_on}, out to "
+            places = 3 * (far_on == 'traces')
+            panel.text(f"Particle {state['picked']} sees {len(s['ids']) - 3 * bool(far_on) - places}, out to "
                        f"{s['circles'][0 if far_on else -1]:.1f} spacings"
-                       f"{', and 3 far leaders' if far_on else ''}. Lines: the "
+                       f"{', and 3 places' if places else ', and 3 far leaders' if far_on else ''}. Lines: the "
                        f"{(size > 0.02 * size.max(initial=0)).sum()} that matter most")
 
     def draw_panel(status):
@@ -803,11 +819,15 @@ def main():
             panel.heading('Right view  [P]')
             state['view'] = panel.choice(
                 {'trails': 'Trails', 'closeup': 'Neighbourhood close-up',
-                 'prefs': '3D preference space'}, state['view'],
+                 'prefs': '3D preference space',
+                 **({'traces': 'Traces left behind'} if state['law'] == 'leader' and state['far'] == 'traces' else {})},
+                state['view'],
                 {'trails': 'Where particles have been, fading',
                  'closeup': 'Follows the picked particle. Click another to move to it',
                  'prefs': 'Each particle at its preference vector, coloured by movement.\n'
-                          'Drag to rotate'})
+                          'Drag to rotate',
+                 'traces': 'What the people who were at each place stood for, fading.\n'
+                           'Brighter where more of them were'})
             if state['view'] == 'prefs':
                 state['rotate'] = panel.checkbox('Auto-rotate  [O]', state['rotate'])
             panel.heading('Left view colours  [C]')
@@ -849,6 +869,7 @@ def main():
     t_last = time.perf_counter()
     lo = hi = 0.0
     recoloured = False
+    left, left_tex = None, None                # traces, and their picture
 
     while not glfw.window_should_close(window):
         glfw.poll_events()
@@ -859,7 +880,7 @@ def main():
             if state['picked'] is None:
                 state['picked'] = middle(pos)
             stats.reset(pos)
-            step_count, state['reset'] = 0, False
+            step_count, state['reset'], left = 0, False, None
             for _, fbo in (trail, trail2):
                 fbo.use()
                 ctx.clear(0, 0, 0)
@@ -871,15 +892,25 @@ def main():
         variant = {k: state[k] for k in ('rule', 'weigh', 'mutual', 'solve', 'tau', 'n_nbr', 'within')}
         who = {k: state[k] for k in (('bond_reach', 'n_far') if state['law'] == 'bonds'
                                      else ('reach', 'average', 'softness'))}
-        far_who = dict(strength=state['far_strength'], reach=state['far_reach'], apart=state['apart'])
         far_on = state['law'] == 'leader' and state['far']
+        far_who = dict(strength=state['trace_strength' if far_on == 'traces' else 'far_strength'],
+                       reach=state['far_reach'], apart=state['apart'])
+        if far_on != 'traces':
+            left = None
+            if state['view'] == 'traces':
+                state['view'] = 'trails'
+        elif left is None:
+            left = traces.Traces(prefs)
+        remember = dict(lasts=state['lasts'], skip=state['skip'])
         slotted = state['law'] == 'slots'
         fades = {k: state[k] for k in ('weak', 'weak_reach', 'room')}
         if slotted:
             bonded.slots = slots.slot_counts(prefs, state['ones'], state['second'], state['limit'])
         if state['running']:
             for _ in range(state['render_every']):
-                if far_on:
+                if left:
+                    new_pos = left.step(pos, prefs, state['crowd'], h=h, **far_who, **remember, **variant)
+                elif far_on:
                     new_pos = far.step(pos, prefs, state['crowd'], h=h, **far_who, **variant)
                 elif state['law'] == 'leader':
                     new_pos = solve.step(pos, prefs, h=h, **variant)
@@ -931,12 +962,18 @@ def main():
         seen_now.clear()
         if state['near'] or state['view'] == 'closeup':
             i = state['picked']
+            if left:                           # the places come later: see below
+                far_who['reach'] = max(state['apart'], 1e-6)
             heard = dict(far_who, voice=far.voices(pos, prefs, state['crowd'], state['n_nbr'],
                                                    state['within'])) if far_on else None
             seen = bonded.look(pos, i, **fades) if slotted else look(
                 pos, prefs, angle, i, state['law'], h=h, far=heard,
                 **{k: state[k] for k in ('rule', 'weigh', 'tau', 'n_nbr', 'within', 'pull',
                                          'room', 'reach', 'bond_reach', 'n_far', 'average', 'softness')})
+            if left:
+                seen = left.look(seen, pos, i, heard['voice'], far_who['strength'], h, state['weigh'],
+                                 state['far_reach'], loudest=state['rule'] == 'loudest',
+                                 apart=state['apart'], skip=state['skip'])
             seen_now.append(seen)
             verts, n_lines, n_marks = overlay(seen, shown, i, spacing)
             vbo_over.write(verts.tobytes())
@@ -1004,6 +1041,13 @@ def main():
             if slotted:
                 draw_bonds(bond_lines(pos, bonded, pos[i] % 1.0), (0.0, 0.0), state['zoom'])
             vao_marks.render(moderngl.POINTS, vertices=1, first=n_lines + n_marks - 1)
+        elif state['view'] == 'traces':
+            if left_tex is None or left_tex.width != left.m:
+                left_tex = ctx.texture((left.m, left.m), 3, dtype='f4')
+            left_tex.write(left.picture().tobytes())
+            left_tex.use(0)
+            quad['mode'] = 1
+            vao_quad.render(moderngl.TRIANGLE_STRIP)
         else:
             trail[0].use(0)
             quad['mode'] = 1
@@ -1024,7 +1068,8 @@ def main():
         rule = (solve.describe(**variant) if state['law'] == 'leader' else
                 f"{LAWS[state['law']]}, jiggle {state['slot_jiggle' if slotted else 'jiggle']:.3g}")
         if far_on:
-            rule += f", far leaders x{state['far_strength']:.2g}" + (' for the crowd' if state['crowd'] else '')
+            name = f"traces for {state['lasts']} steps" if left else 'far leaders'
+            rule += f", {name} x{far_who['strength']:.2g}" + (' for the crowd' if state['crowd'] else '')
         if state['average'] and state['law'] in ('electric', 'gravity'):
             rule += ', averaged directions'
         if state['softness'] < forces.EVERYONE and state['law'] in ('electric', 'gravity'):
